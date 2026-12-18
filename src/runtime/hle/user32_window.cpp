@@ -6,6 +6,11 @@
 // the guest WndProc. Messages Windows sends synchronously (creation,
 // activation, size) are delivered by calling the WndProc directly.
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 #include <SDL3/SDL.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -915,6 +920,25 @@ void UpdateFullscreenAll() {
 
 bool OnMainThread() { return std::this_thread::get_id() == g_main_thread_id; }
 
+// The primary display's notch (NSScreen.safeAreaInsets.top) in points; 0
+// without one or off macOS. Through the Objective-C runtime: AppKit is
+// loaded with SDL's video.
+double MacNotchInsetPoints() {
+#if defined(__APPLE__) && TARGET_OS_OSX
+  struct EdgeInsets { double top, left, bottom, right; };
+  Class screen = objc_getClass("NSScreen");
+  if (!screen) return 0;
+  id screens = reinterpret_cast<id (*)(Class, SEL)>(objc_msgSend)(screen, sel_registerName("screens"));
+  if (!screens) return 0;
+  id first = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(screens, sel_registerName("firstObject"));
+  if (!first || !class_respondsToSelector(object_getClass(first), sel_registerName("safeAreaInsets"))) return 0;
+  const EdgeInsets in = reinterpret_cast<EdgeInsets (*)(id, SEL)>(objc_msgSend)(first, sel_registerName("safeAreaInsets"));
+  return in.top;
+#else
+  return 0;
+#endif
+}
+
 void EnsureSdlVideo() {
   if (g_sdl_up) return;
   if (!OnMainThread()) FatalF("SDL video requested off the main thread");
@@ -936,6 +960,17 @@ void EnsureSdlVideo() {
     g_desktop_density = d;
     g_display_w = g_desktop_w = int(std::lround(float(m->w) * d));
     g_display_h = g_desktop_h = int(std::lround(float(m->h) * d));
+    // macOS keeps a full screen Space below a display's notch: the game
+    // sees the screen below it (16:10 on a MacBook with one), so that its
+    // modes fill the Space instead of fitting the whole panel's aspect into
+    // it with bars. Not when it covers the notch too (a borderless window).
+    if (Game().mac_fullscreen_space) {
+      const double top = MacNotchInsetPoints();
+      if (top > 0) {
+        g_display_h = g_desktop_h = g_desktop_h - int(std::lround(top * d));
+        WarnF("user32: the display has a notch: the screen below it, %dx%d\n", g_desktop_w, g_desktop_h);
+      }
+    }
     // A landscape-only app on a display whose native mode is portrait
     // (phones): modes and screen metrics in the app's orientation, so a
     // mode the game picks from the list is wide like its back buffer.
@@ -2026,11 +2061,21 @@ HLE("user32.dll", GetWindowTextLengthA, 1) {
   return w ? uint32_t(w->title.size()) : 0;
 }
 
-HLE("user32.dll", GetWindowLongA, 2) {
+// Get/SetWindowLongA and W. Windows here have no ANSI or Unicode kind
+// (IsWindowUnicode is false): the W functions read and set the same
+// fields, GWL_WNDPROC included, so a procedure set with SetWindowLongW
+// replaces the window's procedure for every message (Send, Dispatch) and
+// the previous one is returned as is, for CallWindowProc. Messages reach
+// every procedure in their ANSI form (WM_CHAR in Windows-1252).
+
+uint32_t GetWindowLong(Ctx& c) {
   std::lock_guard<std::recursive_mutex> l(g_mu);
   Window* w = Win(Arg(c, 0));
   int32_t idx = int32_t(Arg(c, 1));
-  if (!w) return 0;
+  if (!w) {
+    SetLastError(kErrorInvalidWindowHandle);
+    return 0;
+  }
   switch (idx) {
     case GWL_WNDPROC: return w->wndproc;
     case GWL_HINSTANCE: return w->hinst;
@@ -2048,12 +2093,18 @@ HLE("user32.dll", GetWindowLongA, 2) {
   return 0;
 }
 
-HLE("user32.dll", SetWindowLongA, 3) {
+HLE("user32.dll", GetWindowLongA, 2) { return GetWindowLong(c); }
+HLE("user32.dll", GetWindowLongW, 2) { return GetWindowLong(c); }
+
+uint32_t SetWindowLong(Ctx& c) {
   std::lock_guard<std::recursive_mutex> l(g_mu);
   Window* w = Win(Arg(c, 0));
   int32_t idx = int32_t(Arg(c, 1));
   uint32_t v = Arg(c, 2), old = 0;
-  if (!w) return 0;
+  if (!w) {
+    SetLastError(kErrorInvalidWindowHandle);
+    return 0;
+  }
   switch (idx) {
     case GWL_WNDPROC: old = w->wndproc; w->wndproc = v; return old;
     case GWL_HWNDPARENT: old = w->parent; w->parent = v; return old;
@@ -2068,6 +2119,9 @@ HLE("user32.dll", SetWindowLongA, 3) {
   }
   return old;
 }
+
+HLE("user32.dll", SetWindowLongA, 3) { return SetWindowLong(c); }
+HLE("user32.dll", SetWindowLongW, 3) { return SetWindowLong(c); }
 
 // ---- focus and activation ---------------------------------------------------------
 
@@ -2283,9 +2337,14 @@ HLE("user32.dll", TranslateMessage, 1) {
 HLE("user32.dll", TranslateAcceleratorA, 3) { return 0; }
 HLE("user32.dll", IsDialogMessageA, 2) { return 0; }
 
-HLE("user32.dll", CallWindowProcA, 5) {
+// CallWindowProcA/W(proc, hwnd, msg, wparam, lparam): the procedure
+// called directly with the message (see GetWindowLong: no ANSI/Unicode
+// translation).
+uint32_t CallWindowProc(Ctx& c) {
   return CallGuest(c, Arg(c, 0), {Arg(c, 1), Arg(c, 2), Arg(c, 3), Arg(c, 4)});
 }
+HLE("user32.dll", CallWindowProcA, 5) { return CallWindowProc(c); }
+HLE("user32.dll", CallWindowProcW, 5) { return CallWindowProc(c); }
 
 uint32_t DefWindowProc(Ctx& c) {
   uint32_t hwnd = Arg(c, 0), msg = Arg(c, 1), wp = Arg(c, 2);
