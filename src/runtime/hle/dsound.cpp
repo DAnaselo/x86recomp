@@ -169,36 +169,76 @@ class RingSource : public audio::Source {
     const Format& f = d_->fmt;
     float* const first = out;
     int got = 0;
-    for (; got < n; got++) {
+    const bool direct_channels = (f.channels <= 2 || channels_ > 2);
+    const bool fast_s16 = direct_channels && f.bits == 16 && f.block == uint16_t(f.channels * 2);
+    const bool track_fresh = !d_->fresh.empty() && loop;
+    const auto& notify = d_->notify;
+
+    while (got < n) {
       if (!frames || (!loop && next_ >= frames)) break;
-      const uint8_t* p = d_->bytes.data() + size_t(next_ % frames) * f.block;
-      if (f.channels <= 2 || channels_ > 2) {
-        for (int c = 0; c < f.channels; c++) *out++ = SampleAt(f, p, c);
+      const int64_t pos = next_ % frames;
+      int64_t run = std::min<int64_t>(int64_t(n - got), frames - pos);
+
+      // §14: Split contiguous read at sorted notification boundaries instead of
+      // scanning d_->notify on every sample frame.
+      auto notify_it = notify.end();
+      if (!notify.empty()) {
+        notify_it = std::lower_bound(
+            notify.begin(), notify.end(), pos,
+            [](const std::pair<int64_t, uint32_t>& e, int64_t target) { return e.first < target; });
+        if (notify_it != notify.end() && notify_it->first < pos + run)
+          run = notify_it->first - pos + 1;
+      }
+
+      // Check 64-frame fresh diagnostic blocks touched by [pos, pos + run) when audio logging is active.
+      if (track_fresh) {
+        int64_t blk = (pos + 63) & ~63LL;
+        for (; blk < pos + run; blk += 64) {
+          uint8_t& fr = d_->fresh[size_t(blk / 64)];
+          d_->blocks_read++;
+          if (!fr) d_->underruns++;
+          fr = 0;
+          const size_t off = size_t(blk) * f_block();
+          const size_t len = std::min<size_t>(64 * f_block(), d_->bytes.size() - off);
+          if (std::memcmp(d_->bytes.data() + off, GPtr(d_->mem + uint32_t(off)), len) != 0) d_->stale++;
+        }
+      }
+
+      const uint8_t* p = d_->bytes.data() + size_t(pos) * f.block;
+      if (fast_s16) {
+        const size_t total_samples = size_t(run) * size_t(f.channels);
+        constexpr float kInv32768 = 1.0f / 32768.0f;  // exact binary power of 2
+        for (size_t s = 0; s < total_samples; s++) {
+          int16_t v;
+          std::memcpy(&v, p + 2 * s, 2);
+          *out++ = float(v) * kInv32768;
+        }
+      } else if (direct_channels) {
+        for (int64_t k = 0; k < run; k++, p += f.block) {
+          for (int c = 0; c < f.channels; c++) *out++ = SampleAt(f, p, c);
+        }
       } else {
         // WAVEFORMATEXTENSIBLE order: FL FR C LFE BL BR SL SR. Centre and
         // surrounds at -3 dB into both sides; LFE left out.
-        float frame[8];
-        for (int c = 0; c < f.channels && c < 8; c++) frame[c] = SampleAt(f, p, c);
-        float l, r;
-        audio::FoldToStereo(frame, std::min<int>(f.channels, 8), &l, &r);
-        *out++ = std::clamp(l, -1.0f, 1.0f);
-        *out++ = std::clamp(r, -1.0f, 1.0f);
+        const int ch = std::min<int>(f.channels, 8);
+        for (int64_t k = 0; k < run; k++, p += f.block) {
+          float frame[8];
+          for (int c = 0; c < ch; c++) frame[c] = SampleAt(f, p, c);
+          float l, r;
+          audio::FoldToStereo(frame, ch, &l, &r);
+          *out++ = std::clamp(l, -1.0f, 1.0f);
+          *out++ = std::clamp(r, -1.0f, 1.0f);
+        }
       }
-      if (!d_->fresh.empty() && loop && (next_ % frames) % 64 == 0) {
-        uint8_t& f = d_->fresh[size_t((next_ % frames) / 64)];
-        d_->blocks_read++;
-        if (!f) d_->underruns++;
-        f = 0;
-        const size_t off = size_t(next_ % frames) * f_block();
-        const size_t len = std::min<size_t>(64 * f_block(), d_->bytes.size() - off);
-        if (std::memcmp(d_->bytes.data() + off, GPtr(d_->mem + uint32_t(off)), len) != 0) d_->stale++;
-      }
-      next_++;
-      // Notifications at the frame just taken.
-      if (!d_->notify.empty()) {
-        const int64_t cur = (next_ - 1) % frames;
-        for (const auto& [frame, ev] : d_->notify)
-          if (frame == cur) SignalEventHandle(ev, false);
+
+      const int64_t end_pos = pos + run - 1;
+      next_ += run;
+      got += int(run);
+
+      // Signal all notifications positioned at end_pos in exact order.
+      if (notify_it != notify.end() && notify_it->first == end_pos) {
+        for (; notify_it != notify.end() && notify_it->first == end_pos; ++notify_it)
+          SignalEventHandle(notify_it->second, false);
       }
     }
     // RECOMP_AUDIO_DUMP=dir: what a looping ring gives the mixer, raw float

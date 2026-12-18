@@ -1210,7 +1210,72 @@ void Mixer::MixBed(Voice& v, float* out, int frames) {
   }
   const float dl = (tl - v.cur_l_) / frames, dr = (tr - v.cur_r_) / frames;
   const double step = (v.rate > 0 ? v.rate : v.src->rate()) / double(rate_);
-  for (int i = 0; i < frames; i++) {
+  int i = 0;
+  // §14: 1:1 six-channel fast path (zero fractional phase): drains contiguous
+  // frames directly from v.buf_ without per-sample interpolation or Fetch.
+  if (step == 1.0 && v.frac_ == 0.0 && !v.at_end_ && v.src->channels() == kBedChannels) {
+    while (i < frames && !v.at_end_) {
+      const size_t avail = v.buf_.size() / size_t(kBedChannels) - v.buf_head_;
+      const int run = std::min(frames - i, int(avail));
+      if (run < 2) {
+        v.cur_l_ += dl;
+        v.cur_r_ += dr;
+        const float mid = 0.5f * (v.cur_l_ + v.cur_r_);
+        const float g[kBedChannels] = {v.cur_l_, v.cur_r_, mid, mid, v.cur_l_, v.cur_r_};
+        float* o = out + size_t(kBedChannels) * size_t(i);
+        for (int c = 0; c < kBedChannels; c++) o[c] += v.a_[c] * g[c];
+        for (int c = 0; c < kBedChannels; c++) v.a_[c] = v.b_[c];
+        v.pos_++;
+        if (!Fetch(v, v.b_)) {
+          v.at_end_ = true;
+          for (int c = 0; c < kBedChannels; c++) v.b_[c] = v.a_[c];
+        }
+        i++;
+        continue;
+      }
+      // Emit v.a_ (frame i), v.b_ (frame i+1), then run-2 frames from v.buf_.
+      auto emit_one = [&](const float* s, int idx) {
+        v.cur_l_ += dl;
+        v.cur_r_ += dr;
+        const float mid = 0.5f * (v.cur_l_ + v.cur_r_);
+        float* o = out + size_t(kBedChannels) * size_t(idx);
+        o[0] += s[0] * v.cur_l_;
+        o[1] += s[1] * v.cur_r_;
+        o[2] += s[2] * mid;
+        o[3] += s[3] * mid;
+        o[4] += s[4] * v.cur_l_;
+        o[5] += s[5] * v.cur_r_;
+      };
+      emit_one(v.a_, i);
+      emit_one(v.b_, i + 1);
+      const float* src = v.buf_.data() + v.buf_head_ * size_t(kBedChannels);
+      const int bulk = run - 2;
+      if (dl == 0.0f && dr == 0.0f) {
+        const float gl = v.cur_l_, gr = v.cur_r_, gm = 0.5f * (gl + gr);
+        float* o = out + size_t(kBedChannels) * size_t(i + 2);
+        for (int k = 0; k < bulk; k++, o += kBedChannels, src += kBedChannels) {
+          o[0] += src[0] * gl;
+          o[1] += src[1] * gr;
+          o[2] += src[2] * gm;
+          o[3] += src[3] * gm;
+          o[4] += src[4] * gl;
+          o[5] += src[5] * gr;
+        }
+      } else {
+        for (int k = 0; k < bulk; k++, src += kBedChannels) emit_one(src, i + 2 + k);
+      }
+      // Reload v.a_ and v.b_ from the last 2 frames of this run in v.buf_.
+      const float* tail = v.buf_.data() + (v.buf_head_ + size_t(bulk)) * size_t(kBedChannels);
+      for (int c = 0; c < kBedChannels; c++) {
+        v.a_[c] = tail[c];
+        v.b_[c] = tail[kBedChannels + c];
+      }
+      v.buf_head_ += size_t(run);
+      v.pos_ += run;
+      i += run;
+    }
+  }
+  for (; i < frames; i++) {
     const float f = float(v.frac_);
     v.cur_l_ += dl;
     v.cur_r_ += dr;

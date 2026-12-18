@@ -2468,7 +2468,8 @@ class MetalRtScene final : public RtScene {
     // The least squared distance from the main camera to its bounds' centre
     // at a draw of it (negative: no camera known at one).
     double seen2 = -1.0;
-    uint64_t id = 0;  // its number (RetainedSlots, DropRetained)
+    uint64_t id = 0;          // its number (RetainedSlots, DropRetained)
+    uint64_t drop_stamp = 0;  // §10: O(1) dedup stamp for DropReplaced victims_
   };
   using RetainedNode = std::pair<const Placed, Retained>;
 
@@ -2909,6 +2910,7 @@ class MetalRtScene final : public RtScene {
       return;
     }
     victims_.clear();
+    const uint64_t drop_stamp = ++drop_seq_;
     for (size_t i = lod ? 0 : replaced_from_; i < pending_.size(); i++) {
       const Pending& p = pending_[i];
       if (p.camera == kCapturedCamera) continue;
@@ -2921,10 +2923,11 @@ class MetalRtScene final : public RtScene {
       float lo[3], hi[3];
       bool bounds = false;
       auto consider = [&](RetainedNode* n) {
-        if (n->second.drawn == frame_ || n->first == at) return;
+        if (n->second.drawn == frame_ || n->second.drop_stamp == drop_stamp || n->first == at) return;
         if (!bounds) WorldBounds(p, lo, hi), bounds = true;
         if (!Similar(lo, hi, n->second.lo, n->second.hi)) return;
-        if (std::find(victims_.begin(), victims_.end(), n) == victims_.end()) victims_.push_back(n);
+        n->second.drop_stamp = drop_stamp;
+        victims_.push_back(n);
       };
       if (g != retained_geo_.end())
         for (RetainedNode* n : g->second) consider(n);
@@ -4223,6 +4226,7 @@ class MetalRtScene final : public RtScene {
   KeyMap<std::vector<RetainedNode*>> retained_geo_{0, KeyHasher{&key_hashes_}};
   std::unordered_map<Placed, std::vector<RetainedNode*>, PlacedHash> retained_world_;
   std::vector<RetainedNode*> victims_;  // DropReplaced's working list
+  uint64_t drop_seq_ = 0;               // DropReplaced's O(1) stamp counter
   std::vector<const Retained*> listed_retained_;  // TlasCount's for MakeTlas
   size_t replaced_from_ = 0;            // pending_ checked by DropReplaced so far
   // The static instances (Placed) the last presented frame's TLAS listed,

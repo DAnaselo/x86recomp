@@ -101,14 +101,22 @@ bool GuestAllocator::Commit(uint64_t va, uint64_t size, Prot prot) {
   Region r;
   if (!FindLocked(va, &r) || uint64_t(va) + size > uint64_t(r.base) + r.size)
     return false;
-  // Commit only pages not already committed, so existing data survives
-  // (MEM_COMMIT on committed pages is a no-op apart from protection).
-  uint64_t s = va & ~(kPage - 1), e = RoundUp(va + size, kPage);
-  for (uint64_t p = s; p < e; p += kPage) {
-    if (mem_->IsCommitted(p))
-      mem_->Protect(p, kPage, prot);
-    else
-      mem_->Commit(p, kPage, prot);
+  if (!size) return true;
+  // §8: Coalesce contiguous runs of fresh vs already-committed guest pages
+  // into single range calls so existing data survives (MEM_COMMIT on committed
+  // pages updates protection only) while large commits issue 1 mprotect
+  // instead of one per 4 KiB page.
+  const uint64_t s = va & ~(kPage - 1), e = RoundUp(va + size, kPage);
+  uint64_t p = s;
+  while (p < e) {
+    const bool committed = mem_->IsCommitted(p);
+    uint64_t run_end = p + kPage;
+    while (run_end < e && mem_->IsCommitted(run_end) == committed) run_end += kPage;
+    const uint64_t run_size = run_end - p;
+    const bool ok = committed ? mem_->Protect(p, run_size, prot)
+                              : mem_->Commit(p, run_size, prot);
+    if (!ok) return false;
+    p = run_end;
   }
   return true;
 }

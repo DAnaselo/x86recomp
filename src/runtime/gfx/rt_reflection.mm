@@ -104,7 +104,8 @@ struct RtReflectionParams {
   float sparse_spec; // kRtReflectionSparseSpec
   float wet_distance; // kRtReflectionWetDistance
   uint sparse_all;    // every pixel one of 2 x 2 (the checkerboard on)
-  uint pad2[2];
+  uint stats;         // 1 emits detailed counts[1..7]; 0 emits counts[0] (traced) only
+  uint pad2;
 };
 // Texel of t at the place of depth pixel c (the depth `size`).
 float4 rt_gbuf(texture2d<float, access::read> t, uint2 c, uint2 size) {
@@ -593,20 +594,25 @@ void rt_reflect_listed(D t, texture2d<float, access::read> normal, texture2d<flo
     o = half4(half3(rgb), half(a));
     d = dist.read(gid).r;
   }
-  const uint traced = simd_sum(s != 0u ? 1u : 0u), hits = simd_sum(s == 1u || s == 6u ? 1u : 0u),
-             misses = simd_sum(s == 2u ? 1u : 0u), bare = simd_sum(s == 3u ? 1u : 0u),
-             back = simd_sum(s == 4u || s == 5u ? 1u : 0u), back_captured = simd_sum(s == 5u ? 1u : 0u),
-             other_back = simd_sum(s == 6u ? 1u : 0u);
-  const float sum = simd_sum(s == 1u || s == 6u ? d : 0.0);
-  if (simd_is_first() && traced != 0u) {
+  const uint traced = simd_sum(s != 0u ? 1u : 0u);
+  if (p.stats != 0u) {
+    const uint hits = simd_sum(s == 1u || s == 6u ? 1u : 0u),
+               misses = simd_sum(s == 2u ? 1u : 0u), bare = simd_sum(s == 3u ? 1u : 0u),
+               back = simd_sum(s == 4u || s == 5u ? 1u : 0u), back_captured = simd_sum(s == 5u ? 1u : 0u),
+               other_back = simd_sum(s == 6u ? 1u : 0u);
+    const float sum = simd_sum(s == 1u || s == 6u ? d : 0.0);
+    if (simd_is_first() && traced != 0u) {
+      atomic_fetch_add_explicit(&counts[0], traced, memory_order_relaxed);
+      atomic_fetch_add_explicit(&counts[1], hits, memory_order_relaxed);
+      atomic_fetch_add_explicit(&counts[2], misses, memory_order_relaxed);
+      atomic_fetch_add_explicit(&counts[3], bare, memory_order_relaxed);
+      atomic_fetch_add_explicit((device atomic_float*)(counts + 4), sum, memory_order_relaxed);
+      atomic_fetch_add_explicit(&counts[5], back, memory_order_relaxed);
+      atomic_fetch_add_explicit(&counts[6], back_captured, memory_order_relaxed);
+      atomic_fetch_add_explicit(&counts[7], other_back, memory_order_relaxed);
+    }
+  } else if (simd_is_first() && traced != 0u) {
     atomic_fetch_add_explicit(&counts[0], traced, memory_order_relaxed);
-    atomic_fetch_add_explicit(&counts[1], hits, memory_order_relaxed);
-    atomic_fetch_add_explicit(&counts[2], misses, memory_order_relaxed);
-    atomic_fetch_add_explicit(&counts[3], bare, memory_order_relaxed);
-    atomic_fetch_add_explicit((device atomic_float*)(counts + 4), sum, memory_order_relaxed);
-    atomic_fetch_add_explicit(&counts[5], back, memory_order_relaxed);
-    atomic_fetch_add_explicit(&counts[6], back_captured, memory_order_relaxed);
-    atomic_fetch_add_explicit(&counts[7], other_back, memory_order_relaxed);
   }
   if (in) {
     out.write(o, gid);

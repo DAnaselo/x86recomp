@@ -24,6 +24,29 @@ add_executable(depth_clear_test depth_clear_test.cpp)
 target_include_directories(depth_clear_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME depth_clear COMMAND depth_clear_test)
 
+# drs_control_test: DRS tier construction, serial gating, overload/recovery (§4).
+add_executable(drs_control_test drs_control_test.cpp)
+target_include_directories(drs_control_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_features(drs_control_test PRIVATE cxx_std_20)
+add_test(NAME drs_control COMMAND drs_control_test)
+set_tests_properties(drs_control PROPERTIES LABELS "fast")
+
+# dispatch_table_test: compact aligned + open-addressed indirect-call table (§7).
+add_executable(dispatch_table_test dispatch_table_test.cpp)
+target_include_directories(dispatch_table_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_features(dispatch_table_test PRIVATE cxx_std_20)
+add_test(NAME dispatch_table COMMAND dispatch_table_test)
+set_tests_properties(dispatch_table PROPERTIES LABELS "fast")
+
+# guest_alloc_batch_test: batched commits & coalesced decommits preserving data (§8).
+add_executable(guest_alloc_batch_test guest_alloc_batch_test.cpp
+               "${PROJECT_SOURCE_DIR}/src/runtime/guest_alloc.cpp"
+               "${PROJECT_SOURCE_DIR}/src/runtime/guest_memory.cpp")
+target_include_directories(guest_alloc_batch_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_features(guest_alloc_batch_test PRIVATE cxx_std_20)
+add_test(NAME guest_alloc_batch COMMAND guest_alloc_batch_test)
+set_tests_properties(guest_alloc_batch PROPERTIES LABELS "fast")
+
 # xlive_net_test: system link's parts without sockets (hle/xlive_net.h);
 # portable.
 add_executable(xlive_net_test xlive_net_test.cpp)
@@ -476,7 +499,7 @@ if(APPLE)
   set_source_files_properties(rt_shadow_test.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
   target_link_libraries(rt_shadow_test PRIVATE recomp_gfx recomp_hlsl "-framework Metal" "-framework Foundation")
   add_test(NAME rt_shadow COMMAND rt_shadow_test)
-  set_tests_properties(rt_shadow PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MTL_DEBUG_LAYER=1")
+  set_tests_properties(rt_shadow PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MTL_DEBUG_LAYER=1" LABELS "slow")
 endif()
 
 # rt_light_shadow_test: ray-traced shadow masks of local lights (gfx/
@@ -690,4 +713,8 @@ if(NOT RECOMP_IOS)
   target_link_libraries(lift_flags_test PRIVATE recomp_x87 recomp_image)
   target_compile_options(lift_flags_test PRIVATE -O1 -fno-strict-aliasing)
   add_test(NAME lift_flags COMMAND lift_flags_test)
+  set_tests_properties(lift_flags PROPERTIES LABELS "slow")
+  # §16: Fast deterministic local smoke variant (500 trials vs 20,000 full).
+  add_test(NAME lift_flags_smoke COMMAND lift_flags_test 500)
+  set_tests_properties(lift_flags_smoke PROPERTIES LABELS "fast")
 endif()

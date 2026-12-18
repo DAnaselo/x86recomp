@@ -377,9 +377,14 @@ int FileFd(KObject* o) {
 bool CloseHandleValue(uint32_t h) {
   if (h < kFirstHandle || ((h - kFirstHandle) & 3u) != 0) return false;
   const size_t idx = size_t(h - kFirstHandle) >> 2;
-  std::lock_guard<std::mutex> l(g_handles_mu);
-  if (idx >= g_handles.size() || !g_handles[idx]) return false;
-  g_handles[idx].reset();
+  // §13: Release the last shared_ptr reference (and any close(fd) destructor)
+  // outside g_handles_mu so closing a descriptor never stalls concurrent I/O.
+  std::shared_ptr<KObject> victim;
+  {
+    std::lock_guard<std::mutex> l(g_handles_mu);
+    if (idx >= g_handles.size() || !g_handles[idx]) return false;
+    victim = std::move(g_handles[idx]);
+  }
   return true;
 }
 

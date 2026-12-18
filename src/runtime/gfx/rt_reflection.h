@@ -173,7 +173,8 @@ struct RtReflectionParams {
   // and at night; a subway train's cars made 10 ms a frame of reflections
   // at a station's platform), the others filled as wet ground's.
   uint32_t sparse_all = 0;
-  uint32_t pad2[2] = {};
+  uint32_t stats = 1;  // §10: 1 emits detailed counts[1..7]; 0 emits counts[0] (traced) only
+  uint32_t pad2 = 0;
 };
 static_assert(sizeof(RtReflectionParams) == 336, "kRtReflectionMsl's RtReflectionParams");
 
