@@ -86,8 +86,10 @@
 #include "runtime/gfx/metal_new_target.h"
 #include "runtime/gfx/metal_prelude.h"
 #include "runtime/gfx/auto_hdr.h"
+#include "runtime/gfx/clear_only_cap.h"
 #include "runtime/gfx/depth_clear.h"
 #include "runtime/gfx/drs_control.h"
+#include "runtime/gfx/frame_gen_state.h"
 #include "runtime/gfx/output_curve.h"
 #include "runtime/gfx/rcas.h"
 #include "runtime/gfx/reversed_z.h"
@@ -789,6 +791,7 @@ class MetalDevice final : public Device {
       SetUpAheadLanes();
       LoadRecipes();
       LoadMslCache();
+      LoadShaderOrder();
       SetUpShaderLanes();
       SetUpArchive();
       MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
@@ -851,6 +854,7 @@ class MetalDevice final : public Device {
         const int fps = std::atoi(drs);
         if (fps >= 30 && fps <= 240) drs_target_fps_ = fps;
       }
+      if (const char* ce = std::getenv("RECOMP_CAP_EMPTY_PRESENTS")) cap_empty_presents_ = *ce != '0';
       if (const char* lb = std::getenv("RECOMP_LOD_BIAS")) {
         lod_bias_override_ = std::clamp(float(std::atof(lb)), -2.0f, 2.0f);
         has_lod_bias_override_ = true;
@@ -867,14 +871,7 @@ class MetalDevice final : public Device {
       drs_min_scale_ = 0.50f;
       drs_max_scale_ = render_scale_;
       drs_.Configure(drs_min_scale_, drs_max_scale_, render_scale_);
-      if (drs_target_fps_ > 0) {
-        if (drs_.tiers.size() <= 1)
-          std::fprintf(stderr, "gfx: dynamic resolution scaling fixed at %.2f (no lower supported tier)\n",
-                       drs_max_scale_);
-        else
-          std::fprintf(stderr, "gfx: dynamic resolution scaling targeting %d fps (%zu tiers, %.2f..%.2f)\n",
-                       drs_target_fps_, drs_.tiers.size(), drs_.tiers.front(), drs_.tiers.back());
-      }
+      if (drs_target_fps_ > 0 && upscaler_ == Upscaler::MetalFX) LogDrsConfig();
       if (upscaler_ != Upscaler::Off)
         std::fprintf(stderr, "gfx: scene at %.2f of the back buffer, then %s\n", render_scale_,
                      upscaler_ == Upscaler::MetalFX ? "MetalFX (temporal)"
@@ -1040,7 +1037,21 @@ class MetalDevice final : public Device {
     // The shader lanes likewise: a compile running is waited for, those
     // queued do nothing (shader_jobs_ closed).
     for (dispatch_queue_t q : lanes_) dispatch_sync(q, ^{});
+    if (urgent_lane_) dispatch_sync(urgent_lane_, ^{});
+    if (dn_prep_queue_) dispatch_sync(dn_prep_queue_, ^{});
     step("the shader lanes");
+    if (shader_order_file_) {
+      std::fclose(shader_order_file_);
+      shader_order_file_ = nullptr;
+    }
+    if (msl_file_) {
+      std::fclose(msl_file_);
+      msl_file_ = nullptr;
+    }
+    if (recipe_file_) {
+      std::fclose(recipe_file_);
+      recipe_file_ = nullptr;
+    }
     // What was added to the pipeline archive saved, waited for 2 s at most.
     if (archive_) archive_->Close(2.0);
     step("the pipeline archive");
@@ -1632,6 +1643,7 @@ class MetalDevice final : public Device {
   void StretchRect(ColorTarget src, const Rect& sr, ColorTarget dst, const Rect& dr,
                    bool linear) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
+    frame_had_nonclear_ = true;
     @autoreleasepool {
       int sw, sh, dw, dh;
       Tex* st = nullptr;
@@ -1836,9 +1848,16 @@ class MetalDevice final : public Device {
       if (flags & 2) clear_depth_ = z;
       if (flags & 4) clear_stencil_ = uint8_t(stencil);
       if (pass_.low && (flags & 1) != 0) low_color_full_overwrite_ = true;
-    clear_flags_ |= flags & 7;
+      clear_flags_ |= flags & 7;
+      if (pass_.targets == 1 && pass_.color[0] == backbuffer_) {
+        frame_clear_flags_ |= flags & 7;
+        if (flags & 1) frame_clear_argb_ = color;
+      } else {
+        frame_had_nonclear_ = true;
+      }
       return;
     }
+    frame_had_nonclear_ = true;
     // Otherwise a triangle per rectangle, scissored to it, writing exactly
     // what the flags say.
     if ((flags & 1) && pass_.targets > 1)
@@ -1899,8 +1918,31 @@ class MetalDevice final : public Device {
     uint64_t submitted_serial = 0;
     bool pace_after = false;
     bool vsync_now = false;
+    bool skip_present = false;
+    uint64_t skip_sleep_ns = 0;
     {
       std::lock_guard<std::recursive_mutex> l(mu_);
+      bool overlay_active = false;
+      if (const PresentOverlayFn fn = ::recomp::PresentOverlay()) {
+        PresentOverlayBitmap bm{};
+        if (fn(bb_w_, bb_h_, 1.0f, first_scene_, &bm) && bm.rgba && bm.width > 0 && bm.height > 0)
+          overlay_active = true;
+      }
+      const bool is_clear_only = !frame_open_ && !frame_had_nonclear_ && !overlay_active && !recorder_;
+      const ClearOnlyCap::Signature cap_sig{bb_w_, bb_h_, frame_clear_flags_, frame_clear_argb_};
+      frame_had_nonclear_ = false;
+      frame_clear_flags_ = 0;
+      const ClearOnlyCap::Decision cap_dec =
+          clear_only_cap_.Evaluate(cap_empty_presents_, is_clear_only, cap_sig, NowNs());
+      if (cap_dec.skip_gpu) {
+        FirstScene();
+        EndBoostLate();
+        AdoptFinished();
+        clear_flags_ = 0;
+        skip_present = true;
+        skip_sleep_ns = cap_dec.sleep_ns;
+      }
+      if (!skip_present) {
       FirstScene();
       EndBoostLate();
       // The flight recorder (flight_recorder.h): the frame as shown and the
@@ -1959,6 +2001,11 @@ class MetalDevice final : public Device {
       EndFrame();
       if (drs_target_fps_ > 0) UpdateDynamicResolution();
       pace_after = low_latency_ && !sync_;
+      }
+    }
+    if (skip_present) {
+      if (skip_sleep_ns > 0) SDL_DelayPrecise(skip_sleep_ns);
+      return;
     }
     if (pace_after) PaceAfterPresent(submitted_serial, vsync_now);
   }
@@ -2424,12 +2471,12 @@ class MetalDevice final : public Device {
                        r.ambient_registers[1] < 224;
     // (Its variants are made from the same translation: given the ray
     // queries, or not, alike.)
-    if (!sh.rt_forward || !slots) {
+    if (!(sh.rt_forward || sh.rt_forward_pending) || !slots) {
       WarnF("gfx: ray-traced forward reflections: pixel shader %016llx: sampler %u, origin v%u, light c%u, colour "
             "c%u, ambient c%u c%u%s: nothing hit\n",
             (unsigned long long)sh.hash, r.sampler, r.origin_input, r.light_register, r.colour_register,
             r.ambient_registers[0], r.ambient_registers[1],
-            sh.rt_forward ? "" : " (its translation not given the ray queries)");
+            (sh.rt_forward || sh.rt_forward_pending) ? "" : " (its translation not given the ray queries)");
       return;
     }
     sh.ray_forward = true;
@@ -2441,10 +2488,12 @@ class MetalDevice final : public Device {
     if (!rt_forward_ || !shadow_masker_ || it == shaders_.end() || it->second.stage != hlsl::Stage::Pixel) return;
     Shader& sh = it->second;
     sh.forward_shadow = s;
-    if (!sh.rt_forward || sh.ray_shadow_sampler < 0 || s.light_register >= 224) {
+    if (!(sh.rt_forward || sh.rt_forward_pending) || sh.ray_shadow_sampler < 0 || s.light_register >= 224) {
       WarnF("gfx: ray-traced forward shadows: pixel shader %016llx: sampler %u, light c%u%s: all lit\n",
             (unsigned long long)sh.hash, s.sampler, s.light_register,
-            sh.rt_forward && sh.ray_shadow_sampler >= 0 ? "" : " (its translation not given the ray queries)");
+            (sh.rt_forward || sh.rt_forward_pending) && sh.ray_shadow_sampler >= 0
+                ? ""
+                : " (its translation not given the ray queries)");
       return;
     }
     sh.ray_forward_shadow = true;
@@ -2710,14 +2759,22 @@ class MetalDevice final : public Device {
       sid_by_hash_[sh.hash] = sid;
       if (shared) {
         const Shader& t = shaders_.at(twin);
-        Give(sid, t.fn, t.has_lean, t.rt_forward, t.fwd_plain, t.fwd_plain_fn);
-        PrebuildFor(sh.hash);
+        if (t.rt_forward_pending) {
+          GiveFallback(sid, t.fn, t.has_lean);
+          rt_upgrade_waiters_.Add(hash, sid);
+        } else {
+          Give(sid, t.fn, t.has_lean, t.rt_forward, t.fwd_plain, t.fwd_plain_fn);
+          PrebuildFor(sh.hash);
+        }
       } else if (now) {
         TakeOver(hash, c, true);
         Give(sid, c.fn, c.has_lean, c.patched, c.plain, c.plain_fn);
         PrebuildFor(sh.hash);
       } else if (waiters_.Add(hash, sid)) {
         // The first of its translation: a job (the others wait for it).
+        if (forward && rt_shader_fallback_) {
+          rt_fallback_src_[hash] = RtFallbackSrc{glsl, msl, translated};
+        }
         id<MTLDevice> dev = dev_;
         shader_jobs_.Add(hash, [dev, glsl = std::move(glsl), vertex, forward, msl = std::move(msl),
                                 translated](bool on_lane) {
@@ -2941,6 +2998,7 @@ class MetalDevice final : public Device {
       auto it = msl_cache_.find(hash);
       if (it == msl_cache_.end() || it->second == c.from) CacheMsl(hash, *c.plain);
     }
+    RecordShaderCost(hash, c.translate_ns + c.library_ns);
     if (c.lean) {
       std::lock_guard<std::mutex> l(lean_mu_);
       lean_.emplace(hash, c.lean);
@@ -2969,6 +3027,7 @@ class MetalDevice final : public Device {
       fwd_plain_++;
     }
     sh.rt_forward = patched;
+    sh.rt_forward_pending = false;
     if (patched) {
       // (Its plain MSL, for a pipeline the patched function cannot make:
       // PlainPipeline.)
@@ -2986,9 +3045,31 @@ class MetalDevice final : public Device {
     Rec([this, sid, f, hash, pf] {
       enc_shaders_[sid] = f;
       enc_shader_hash_[sid] = hash;
+      enc_shader_fallback_.erase(sid);
       // (StandIn's function, made with the shader: nothing compiled for it
       // by the draw that first needs it but its pipeline.)
       if (pf) standin_fn_[sid] = pf;
+    });
+  }
+
+  // Temporary plain (non-ray-query) fallback given when a ray-query pixel
+  // shader is first drawn before its background ray-query compile finishes.
+  // Keeps `rt_forward = false` so its pipeline key omits kRtForwardPs and
+  // never collides with the full ray-query pipeline published at a later
+  // frame boundary.
+  void GiveFallback(ShaderId sid, id<MTLFunction> plain_fn, bool has_lean) {
+    Shader& sh = shaders_.at(sid);
+    sh.fn = plain_fn;
+    sh.has_lean = has_lean;
+    sh.rt_forward = false;
+    sh.rt_forward_pending = true;
+    Keep(sh.fn);
+    __unsafe_unretained id<MTLFunction> f = sh.fn;
+    const uint64_t hash = sh.hash;
+    Rec([this, sid, f, hash] {
+      enc_shaders_[sid] = f;
+      enc_shader_hash_[sid] = hash;
+      enc_shader_fallback_.insert(sid);
     });
   }
 
@@ -2997,7 +3078,9 @@ class MetalDevice final : public Device {
   void Finish(uint64_t hash, Compiled& c, bool here) {
     TakeOver(hash, c, here);
     for (ShaderId sid : waiters_.Take(hash)) Give(sid, c.fn, c.has_lean, c.patched, c.plain, c.plain_fn);
+    for (ShaderId sid : rt_upgrade_waiters_.Take(hash)) Give(sid, c.fn, c.has_lean, c.patched, c.plain, c.plain_fn);
     shader_jobs_.Remove(hash);
+    rt_fallback_src_.erase(hash);
     // The recipes it completes (one an earlier run's recipe names).
     PrebuildFor(hash);
   }
@@ -3011,6 +3094,34 @@ class MetalDevice final : public Device {
     if (sh.fn) return;
     const uint64_t hash = sh.hash;
     const uint64_t t0 = NowNs();
+    // Async ray-query shader fallback: when a slow ray-query pixel shader is
+    // drawn before its background job completes, compile only the fast plain
+    // MSL now and publish the full ray-query shader at a frame boundary once
+    // the background job finishes.
+    if (sh.rt_forward && rt_shader_fallback_ && !lanes_.empty()) {
+      if (std::shared_ptr<Compiled> ready = shader_jobs_.TryGetReady(hash)) {
+        Finish(hash, *ready, false);
+        return;
+      }
+      auto fit = rt_fallback_src_.find(hash);
+      if (fit != rt_fallback_src_.end()) {
+        Compiled plain_c = CompileShader(dev_, fit->second.glsl, false, false, false, fit->second.msl,
+                                         fit->second.translated, false);
+        if (plain_c.error.empty() && plain_c.fn) {
+          TakeOver(hash, plain_c, true);
+          for (ShaderId wid : waiters_.Take(hash)) {
+            GiveFallback(wid, plain_c.fn, plain_c.has_lean);
+            rt_upgrade_waiters_.Add(hash, wid);
+          }
+          PrefetchUrgent(hash);
+          if (perf_) {
+            pc_.shader_ns += NowNs() - t0;
+            pc_.first_drawn++;
+          }
+          return;
+        }
+      }
+    }
     ShaderJobs::How how;
     std::shared_ptr<Compiled> c = shader_jobs_.Get(hash, &how);
     if (!c) FatalF("gfx: shader %u has neither a function nor a job", sid);
@@ -3026,27 +3137,63 @@ class MetalDevice final : public Device {
     }
   }
 
-  // At Present: the shaders the lanes have compiled taken over (so their
-  // first draws find them ready); the first time, the lanes started on
-  // all the shaders not compiled yet, in the order they were made.
+  // At Present (frame boundary): adopt shaders finished by background lanes,
+  // publish upgraded ray-query shaders cleanly between frames, and on the
+  // first frame schedule remaining shaders ranked by prior first-use order
+  // and compile cost (with unlisted shaders preserved in creation order).
   void AdoptFinished() {
     if (!lazy_) return;
     TakeOverFinished();
+    if (!rt_upgrade_ready_.empty()) {
+      std::vector<uint64_t> ready;
+      ready.swap(rt_upgrade_ready_);
+      for (uint64_t hash : ready) {
+        if (!rt_upgrade_waiters_.Has(hash)) {
+          if (!waiters_.Has(hash)) {
+            shader_jobs_.Remove(hash);
+            rt_fallback_src_.erase(hash);
+          }
+          continue;
+        }
+        if (std::shared_ptr<Compiled> c = shader_jobs_.Get(hash)) Finish(hash, *c, false);
+      }
+    }
     if (prefetching_ || lanes_.empty()) return;
     prefetching_ = true;
-    for (uint64_t hash : waiters_.KeysInOrder()) Prefetch(hash);
+    std::vector<uint64_t> keys = waiters_.KeysInOrder();
+    if (!shader_order_.empty() && keys.size() > 1) {
+      auto priority_key = [this](uint64_t h) -> std::pair<uint32_t, uint32_t> {
+        auto it = shader_order_.find(h);
+        if (it == shader_order_.end() || it->second.first_use == 0) return {UINT32_MAX, 0};
+        // Pull expensive shaders (>= 50 ms) earlier ahead of their deadline so
+        // ray-query compiles finish before their first draw.
+        uint32_t eff = it->second.first_use;
+        if (it->second.cost_us >= 50000u) eff = eff > 16u ? eff - 16u : 1u;
+        return {eff, UINT32_MAX - it->second.cost_us};
+      };
+      std::stable_sort(keys.begin(), keys.end(), [&](uint64_t a, uint64_t b) {
+        return priority_key(a) < priority_key(b);
+      });
+    }
+    for (uint64_t hash : keys) Prefetch(hash);
   }
 
   // The shaders the lanes have compiled taken over: at Present, and when a
   // shader is made or first drawn (a load presents seldom, and its
   // recipes' pipelines are built ahead as each pair is done, not all in
-  // the first frame). A lock and an empty list when there are none.
+  // the first frame). Shaders currently running on a plain fallback defer
+  // publication to AdoptFinished at a frame boundary.
   void TakeOverFinished() {
     if (!lazy_) return;
     const uint64_t t0 = perf_ ? NowNs() : 0;
     for (uint64_t hash : shader_jobs_.TakeFinished()) {
+      if (rt_upgrade_waiters_.Has(hash)) {
+        rt_upgrade_ready_.push_back(hash);
+        continue;
+      }
       if (!waiters_.Has(hash)) {
         shader_jobs_.Remove(hash);
+        rt_fallback_src_.erase(hash);
         continue;
       }
       if (std::shared_ptr<Compiled> c = shader_jobs_.Get(hash)) Finish(hash, *c, false);
@@ -3060,6 +3207,13 @@ class MetalDevice final : public Device {
     shader_jobs_.Prefetch(hash, [q](std::function<void()> task) { dispatch_async(q, ^{ task(); }); });
   }
 
+  // Dedicated urgent lane for ray-query fallback upgrades and unexpected draws
+  // so they are never starved behind bulk creation-order prefetch backlogs.
+  void PrefetchUrgent(uint64_t hash) {
+    dispatch_queue_t q = urgent_lane_ ? urgent_lane_ : lanes_[next_lane_++ % lanes_.size()];
+    shader_jobs_.Prefetch(hash, [q](std::function<void()> task) { dispatch_async(q, ^{ task(); }); });
+  }
+
   // RECOMP_LAZY_SHADERS=0: every shader compiled in CreateShader, as
   // before. RECOMP_SHADER_LANES=0..8: the lanes compiling shaders ahead (0:
   // none, only when first drawn); by default 3 on macOS, at user-initiated
@@ -3067,6 +3221,8 @@ class MetalDevice final : public Device {
   // compile at a time there, at background priority (an iPad's GPU
   // compiler and cores busy with several slowed the game for minutes).
   void SetUpShaderLanes() {
+    const char* fb = std::getenv("RECOMP_RT_SHADER_FALLBACK");
+    rt_shader_fallback_ = !(fb && *fb == '0');
     const char* lz = std::getenv("RECOMP_LAZY_SHADERS");
     lazy_ = !(lz && *lz == '0');
     if (!lazy_) {
@@ -3089,6 +3245,15 @@ class MetalDevice final : public Device {
           dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)));
 #endif
     }
+    if (n > 0) {
+#if TARGET_OS_IOS || TARGET_OS_TV
+      urgent_lane_ = dispatch_queue_create_with_target("recomp.gfx.shaders.urgent", DISPATCH_QUEUE_SERIAL, AheadQueue());
+#else
+      urgent_lane_ = dispatch_queue_create(
+          "recomp.gfx.shaders.urgent",
+          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+#endif
+    }
   }
 
   void DestroyShader(ShaderId sid) override {
@@ -3102,8 +3267,14 @@ class MetalDevice final : public Device {
       DestroyShader(cap);
     }
     Keep(it->second.fn);
-    // Not compiled yet: the last waiting for its translation drops its job.
-    if (!it->second.fn && waiters_.Remove(it->second.hash, sid)) shader_jobs_.Remove(it->second.hash);
+    // Not compiled yet (or awaiting async ray-query upgrade): drop the job
+    // when the last waiter is destroyed.
+    const bool dropped_wait = !it->second.fn && waiters_.Remove(it->second.hash, sid);
+    const bool dropped_up = it->second.rt_forward_pending && rt_upgrade_waiters_.Remove(it->second.hash, sid);
+    if ((dropped_wait || dropped_up) && !waiters_.Has(it->second.hash) && !rt_upgrade_waiters_.Has(it->second.hash)) {
+      shader_jobs_.Remove(it->second.hash);
+      rt_fallback_src_.erase(it->second.hash);
+    }
     auto h = sid_by_hash_.find(it->second.hash);
     if (h != sid_by_hash_.end() && h->second == sid) sid_by_hash_.erase(h);
     if (sid < shader_at_.size()) shader_at_[sid] = nullptr;
@@ -3140,6 +3311,7 @@ class MetalDevice final : public Device {
       standin_fn_.erase(sid);
       enc_shaders_.erase(sid);
       enc_shader_hash_.erase(sid);
+      enc_shader_fallback_.erase(sid);
     });
     std::lock_guard<std::mutex> fl(fwd_src_mu_);
     fwd_src_.erase(sid);
@@ -3147,6 +3319,7 @@ class MetalDevice final : public Device {
 
   void DrawShader(const ShaderDraw& d) override {
     std::lock_guard<std::recursive_mutex> l(mu_);
+    frame_had_nonclear_ = true;
     for (uint32_t i = 0; i < d.state_count; i++)
       if (d.states[i][0] < rs_.size()) rs_[d.states[i][0]] = d.states[i][1];
     if (d.viewport) viewport_ = *d.viewport;
@@ -3218,6 +3391,8 @@ class MetalDevice final : public Device {
     // the variant drawn (whose compile settles whether it has the ray
     // queries).
     const Shader& drawn_ps = ps_id == d.ps ? ps : *FindShader(ps_id);
+    if (vs.hash) RecordShaderUse(vs.hash);
+    if (drawn_ps.hash) RecordShaderUse(drawn_ps.hash);
     if (!vs.fn) EnsureShader(d.vs);
     if (!drawn_ps.fn) EnsureShader(ps_id);
     // One tracing its reflections itself (the shader drawn has the ray
@@ -6747,11 +6922,78 @@ void main() {
     jitter_[1] = Halton(jitter_phase_ + 1, 3) - 0.5f;
   }
 
+  void LogDrsConfig() const {
+    if (drs_target_fps_ <= 0) return;
+    if (drs_.tiers.size() <= 1)
+      std::fprintf(stderr, "gfx: dynamic resolution scaling fixed at %.2f (no lower supported tier)\n",
+                   drs_max_scale_);
+    else
+      std::fprintf(stderr, "gfx: dynamic resolution scaling targeting %d fps (%zu tiers, %.2f..%.2f)\n",
+                   drs_target_fps_, drs_.tiers.size(), drs_.tiers.front(), drs_.tiers.back());
+  }
+
   // Dynamic resolution scaling (RECOMP_DRS_TARGET_FPS): steps render_scale_
   // cleanly across discrete hardware-supported tiers using completed pure GPU
   // scene duration tagged by frame serial (never CPU stalls or display waits).
+  // When MetalFX's denoiser is active, prepares the target tier's denoiser on
+  // a background queue while keeping the current scale active, then swaps
+  // targets and scaler together at a frame boundary to avoid multi-second
+  // mid-frame stalls.
   void UpdateDynamicResolution() {
     if (drs_target_fps_ <= 0 || (upscaler_ != Upscaler::MetalFX && upscaler_ != Upscaler::Denoise)) return;
+    if (upscaler_ == Upscaler::Denoise && denoiser_) {
+      std::unique_ptr<RtDenoiser::Prepared> ready;
+      float ready_scale = 0.0f;
+      int ready_tier = -1;
+      bool in_flight = false;
+      bool failed = false;
+      {
+        std::lock_guard<std::mutex> l(dn_prep_mu_);
+        in_flight = dn_prep_in_flight_;
+        if (!in_flight && dn_prep_ready_) {
+          ready = std::move(dn_prep_ready_);
+          ready_scale = dn_prep_scale_;
+          ready_tier = dn_prep_tier_;
+        } else if (!in_flight && dn_prep_failed_) {
+          dn_prep_failed_ = false;
+          failed = true;
+        }
+      }
+      if (ready) {
+        const MTLPixelFormat cur_fmt = denoiser_->ColorFormat();
+        const bool cur_hit = reflector_ != nullptr;
+        const uint32_t expected_out_w =
+            (ready_scale < 0.99f && bb_w_ > int(ready->set.w) && bb_h_ > int(ready->set.h)) ? uint32_t(bb_w_)
+                                                                                             : ready->set.w;
+        const uint32_t expected_out_h =
+            (ready_scale < 0.99f && bb_w_ > int(ready->set.w) && bb_h_ > int(ready->set.h)) ? uint32_t(bb_h_)
+                                                                                             : ready->set.h;
+        if (ready->color == cur_fmt && ready->set.hit_on == cur_hit && ready->set.out_w == expected_out_w &&
+            ready->set.out_h == expected_out_h) {
+          const auto t0 = std::chrono::steady_clock::now();
+          const double create_ms = ready->create_ms;
+          std::vector<id> retired;
+          if (denoiser_->Adopt(std::move(ready), &retired)) {
+            for (id o : retired) Keep(o);
+            ResizeSceneTargetsForScale(ready_scale);
+            dn_last_ = false;  // reset temporal history cleanly on the new tier
+            drs_.CommitTier(ready_tier, serial_, 12);
+            const double swap_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr,
+                         "gfx: DRS adjusted scale to %.2f (GPU %.1f ms, target %d fps; async denoiser %.1f ms, swap %.2f ms)\n",
+                         render_scale_, drs_.ema_ms, drs_target_fps_, create_ms, swap_ms);
+          }
+        }
+        return;
+      }
+      if (failed) {
+        drs_.ResetSamples(serial_, 30);
+        return;
+      }
+      if (in_flight) return;  // keep rendering smoothly at current scale while worker prepares
+    }
+
     double gpu_ms = 0.0;
     uint64_t sample_serial = 0;
     {
@@ -6759,8 +7001,65 @@ void main() {
       gpu_ms = pace_->drs_gpu_ms;
       sample_serial = pace_->drs_gpu_serial;
     }
+    int next_tier = drs_.cur_tier;
     float new_scale = render_scale_;
-    if (!drs_.Step(sample_serial, gpu_ms, drs_target_fps_, &new_scale)) return;
+    if (!drs_.SuggestStep(sample_serial, gpu_ms, drs_target_fps_, &next_tier, &new_scale)) return;
+
+    if (upscaler_ == Upscaler::Denoise && denoiser_ && denoiser_->ColorFormat() != MTLPixelFormatInvalid &&
+        bb_w_ > 0 && bb_h_ > 0) {
+#if TARGET_OS_IOS || TARGET_OS_TV
+      // Keep a fixed scale under memory pressure rather than overlapping two
+      // denoiser texture sets in flight.
+      if (os_proc_available_memory() < (192u << 20)) {
+        drs_.ResetSamples(serial_, 60);
+        return;
+      }
+#endif
+      TargetSizing s;
+      s.internal = true;
+      s.taa = false;
+      s.bb_w = bb_w_;
+      s.bb_h = bb_h_;
+      s.render_scale = new_scale;
+      s.boost = rt_boost_;
+      int rw = bb_w_, rh = bb_h_;
+      bool sc = false;
+      TargetSize(s, bb_w_, bb_h_, &rw, &rh, &sc);
+      const uint32_t in_w = uint32_t(std::max(1, rw));
+      const uint32_t in_h = uint32_t(std::max(1, rh));
+      const uint32_t out_w = (new_scale < 0.99f && bb_w_ > int(in_w) && bb_h_ > int(in_h)) ? uint32_t(bb_w_) : in_w;
+      const uint32_t out_h = (new_scale < 0.99f && bb_w_ > int(in_w) && bb_h_ > int(in_h)) ? uint32_t(bb_h_) : in_h;
+      const MTLPixelFormat fmt = denoiser_->ColorFormat();
+      const bool hit = reflector_ != nullptr;
+      if (!dn_prep_queue_) {
+        dn_prep_queue_ = dispatch_queue_create(
+            "recomp.gfx.dn_prep",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+      }
+      {
+        std::lock_guard<std::mutex> l(dn_prep_mu_);
+        dn_prep_in_flight_ = true;
+        dn_prep_failed_ = false;
+        dn_prep_ready_.reset();
+        dn_prep_scale_ = new_scale;
+        dn_prep_tier_ = next_tier;
+      }
+      id<MTLDevice> dev = dev_;
+      std::atomic<bool>* closing = &closing_;
+      dispatch_async(dn_prep_queue_, ^{
+        std::unique_ptr<RtDenoiser::Prepared> p;
+        if (!closing->load()) p = RtDenoiser::Prepare(dev, in_w, in_h, out_w, out_h, fmt, hit);
+        std::lock_guard<std::mutex> l(dn_prep_mu_);
+        dn_prep_in_flight_ = false;
+        if (p && !closing->load())
+          dn_prep_ready_ = std::move(p);
+        else
+          dn_prep_failed_ = true;
+      });
+      return;
+    }
+
+    drs_.CommitTier(next_tier, serial_, 12);
     ResizeSceneTargetsForScale(new_scale);
     std::fprintf(stderr, "gfx: DRS adjusted scale to %.2f (GPU %.1f ms, target %d fps)\n", render_scale_,
                  drs_.ema_ms, drs_target_fps_);
@@ -6887,11 +7186,12 @@ void main() {
     drs_min_scale_ = min_r;
     drs_max_scale_ = render_scale_;
     drs_.Configure(drs_min_scale_, drs_max_scale_, render_scale_);
-    drs_.ResetSamples();
+    drs_.ResetSamples(serial_, 12);
     dn_on_ = true;
     std::fprintf(stderr,
                  "gfx: MetalFX's denoiser on the lit scene before post-processing (render scale %.2f, requested %.2f, supported %.3g-%.3g)\n",
                  render_scale_, requested_render_scale_, lo, hi);
+    LogDrsConfig();
   }
 
   // The denoiser stops for good (why on stderr and in the perf stats): the
@@ -6901,6 +7201,11 @@ void main() {
     if (!dn_on_) return;
     dn_on_ = false;
     dn_why_ = why;
+    {
+      std::lock_guard<std::mutex> l(dn_prep_mu_);
+      dn_prep_ready_.reset();
+      dn_prep_failed_ = false;
+    }
     upscaler_ = dn_fallback_;
     const float restored = (upscaler_ == Upscaler::Smaa || upscaler_ == Upscaler::Taa || upscaler_ == Upscaler::Off)
                                ? 1.0f
@@ -6909,10 +7214,11 @@ void main() {
     drs_max_scale_ = restored;
     ResizeSceneTargetsForScale(restored);
     drs_.Configure(drs_min_scale_, drs_max_scale_, render_scale_);
-    drs_.ResetSamples();
+    drs_.ResetSamples(serial_, 12);
     std::fprintf(stderr, "gfx: MetalFX's denoiser is off: %s; %s instead (render scale %.2f)\n", why,
                  upscaler_ == Upscaler::Taa ? "TAA" : upscaler_ == Upscaler::Smaa ? "SMAA" : "no anti-aliasing",
                  render_scale_);
+    LogDrsConfig();
   }
 
   // A draw of a shader SetRayDenoise took: the lighting pass's first of the
@@ -7205,7 +7511,7 @@ void main() {
     // Pixel shaders: its MSL has the ray queries of its r_rt_reflect calls
     // (rt_forward_reflection.h: its draws bind what they trace with); and
     // taken by SetRayForwardReflection (traced), with what.
-    bool rt_forward = false, ray_forward = false;
+    bool rt_forward = false, rt_forward_pending = false, ray_forward = false;
     RayForwardReflection forward;
     // With rt_forward: its plain MSL (Give; a shader of its translation
     // made later shares it, as its function).
@@ -8097,7 +8403,9 @@ void main() {
       n[0] = 0;
     }
     for (auto& u : last_uniform_) u = {};
-    Rec([this] {
+    const uint64_t fserial = serial_;
+    Rec([this, fserial] {
+      enc_frame_serial_ = fserial;
       // Uploads run before the frame's draws: their command buffer is
       // queued first.
       upload_cb_ = [queue_ commandBuffer];
@@ -8922,7 +9230,9 @@ void main() {
       if (ms > 2)
         std::fprintf(stderr, "gfx: pipeline %zu (key %016llx, frame %llu) compiled in %.1f ms (%zu built ahead so far)\n",
                      pipelines_.size() + 1, (unsigned long long)ArchiveKey(k),
-                     (unsigned long long)draw_serial_.load(std::memory_order_relaxed), ms, prebuilt_used_);
+                     (unsigned long long)(enc_frame_serial_ ? enc_frame_serial_
+                                                            : draw_serial_.load(std::memory_order_relaxed)),
+                     ms, prebuilt_used_);
       if (perf_.load(std::memory_order_relaxed)) {
         const uint64_t ns = uint64_t(ms * 1e6);
         pipe_compiles_.fetch_add(1, std::memory_order_relaxed);
@@ -9155,6 +9465,44 @@ void main() {
     std::fflush(msl_file_);
   }
 
+  void LoadShaderOrder() {
+    shader_order_path_ = ShaderOrderFile(MetalCacheDir());
+    if (FILE* f = std::fopen(shader_order_path_.c_str(), "rb")) {
+      ShaderOrderRecord r;
+      while (std::fread(&r, sizeof r, 1, f) == 1) {
+        auto& e = shader_order_[r.hash];
+        if (r.first_use > 0 && (e.first_use == 0 || r.first_use < e.first_use)) e.first_use = r.first_use;
+        if (r.cost_us > e.cost_us) e.cost_us = r.cost_us;
+      }
+      std::fclose(f);
+    }
+    shader_order_file_ = std::fopen(shader_order_path_.c_str(), "ab");
+    utimes(shader_order_path_.c_str(), nullptr);
+  }
+
+  void RecordShaderUse(uint64_t hash) {
+    if (!shader_use_seen_.insert(hash).second) return;
+    const uint32_t seq = ++shader_use_seq_;
+    auto& e = shader_order_[hash];
+    if (e.first_use == 0 || seq < e.first_use) e.first_use = seq;
+    if (!shader_order_file_) return;
+    const ShaderOrderRecord r{hash, seq, e.cost_us};
+    std::fwrite(&r, sizeof r, 1, shader_order_file_);
+    std::fflush(shader_order_file_);
+  }
+
+  void RecordShaderCost(uint64_t hash, uint64_t ns) {
+    const uint32_t us = uint32_t(std::min<uint64_t>(ns / 1000u, UINT32_MAX));
+    if (us < 5000u) return;  // only persist non-trivial compile costs (>= 5 ms)
+    auto& e = shader_order_[hash];
+    if (us <= e.cost_us) return;
+    e.cost_us = us;
+    if (!shader_order_file_) return;
+    const ShaderOrderRecord r{hash, 0u, us};
+    std::fwrite(&r, sizeof r, 1, shader_order_file_);
+    std::fflush(shader_order_file_);
+  }
+
   void LoadRecipes() {
     // This translation generation's files only (metal_cache.h).
     RemoveOldGenerations(MetalCacheDir());
@@ -9177,6 +9525,7 @@ void main() {
 
   // On the encoding thread: a pipeline just compiled, kept for later runs.
   void RecordRecipe(const PipeKey& k) {
+    if (enc_shader_fallback_.count(k.ps)) return;  // skip temporary plain fallback
     auto vh = enc_shader_hash_.find(k.vs), ph = enc_shader_hash_.find(k.ps);
     if (vh == enc_shader_hash_.end() || ph == enc_shader_hash_.end() || !vh->second || !ph->second) return;
     Recipe r = RecipeOf(vh->second, ph->second, k);
@@ -10041,7 +10390,7 @@ void main() {
             fi.jitterOffsetX = fg_enc_jitter_[0];
             fi.jitterOffsetY = fg_enc_jitter_[1];
             fi.depthReversed = fg_enc_reversed_;
-            fi.shouldResetHistory = NO;
+            fi.shouldResetHistory = fg_hist_.ShouldResetForEncode(fg_enc_reset_);
 #if defined(__MAC_27_0)
             if (@available(macOS 27.0, iOS 27.0, *)) {
               if (fg_enc_have_cam_) {
@@ -10051,6 +10400,7 @@ void main() {
             }
 #endif
             [fi encodeToCommandBuffer:fg_cb];
+            fg_hist_.NoteEncoded(enc_serial);
             MTLRenderPassDescriptor* frp = [MTLRenderPassDescriptor renderPassDescriptor];
             frp.colorAttachments[0].texture = fg_drawable.texture;
             frp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -10077,6 +10427,7 @@ void main() {
         }
 #endif
       }
+      if (!fg_presented) fg_hist_.OnSkippedEncode();
     }
     // Create and enqueue the real presentation buffer strictly AFTER `fg_cb`
     // has been committed, then update `fg_prev_scene_` on `cmd_`.
@@ -10090,6 +10441,7 @@ void main() {
       [pbl copyFromTexture:fg_scene_ toTexture:fg_prev_scene_];
       [pbl endEncoding];
       fg_enc_have_prev_ = true;
+      fg_hist_.NoteHistoryCopied(enc_serial);
     }
     id<CAMetalDrawable> drawable = nil;
     // (For the perf line: how long the encoding thread waits here.)
@@ -10213,6 +10565,7 @@ void main() {
       fg_prev_scene_ = mk(MTLPixelFormatBGRA8Unorm, w, h, cu);
       fg_out_ = mk(MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
       fg_enc_have_prev_ = false;
+      fg_hist_.OnRecreateOrResize();
     }
     if (scene_depth_ && (!fg_depth_ || fg_depth_.width != scene_depth_.width || fg_depth_.height != scene_depth_.height)) {
       for (id o : {(id)fg_depth_, (id)fg_motion_})
@@ -10229,11 +10582,9 @@ void main() {
                                __unsafe_unretained id coupled_scaler) {
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
     if (@available(macOS 26.0, iOS 26.0, *)) {
-      if (fg_interp_ && fg_coupled_scaler_ == (__bridge void*)coupled_scaler) {
-        id<MTLFXFrameInterpolator> fi = fg_interp_;
-        if (fi.inputWidth == in_w && fi.inputHeight == in_h && fi.outputWidth == out_w && fi.outputHeight == out_h)
-          return true;
-      }
+      const FrameGenCacheKey req_key{size_t(in_w), size_t(in_h), size_t(out_w), size_t(out_h),
+                                     (__bridge void*)coupled_scaler};
+      if (fg_interp_ && fg_cache_key_ == req_key) return true;
       MTLFXFrameInterpolatorDescriptor* fd = [MTLFXFrameInterpolatorDescriptor new];
       fd.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
       fd.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
@@ -10246,9 +10597,10 @@ void main() {
       fd.outputHeight = out_h;
       if (coupled_scaler) fd.scaler = coupled_scaler;
       id<MTLFXFrameInterpolator> fi = [fd newFrameInterpolatorWithDevice:dev_];
+      bool coupled_used = coupled_scaler != nil && fi != nil;
       if (!fi && coupled_scaler) {
         fd.scaler = nil;
-        coupled_scaler = nil;
+        coupled_used = false;
         fi = [fd newFrameInterpolatorWithDevice:dev_];
       }
       if (!fi) {
@@ -10258,10 +10610,11 @@ void main() {
         return false;
       }
       fg_interp_ = fi;
-      fg_coupled_scaler_ = (__bridge void*)coupled_scaler;
+      fg_cache_key_ = req_key;
+      fg_hist_.OnRecreateOrResize();
       std::fprintf(stderr, "gfx: MetalFX frame interpolator %lux%lu -> %lux%lu ready%s\n", (unsigned long)in_w,
                    (unsigned long)in_h, (unsigned long)out_w, (unsigned long)out_h,
-                   coupled_scaler ? " (coupled with scaler)" : "");
+                   coupled_used ? " (coupled with scaler)" : "");
       return true;
     }
 #endif
@@ -10873,6 +11226,14 @@ void main() {
   int dn_missed_ = 0;
   uint64_t dn_frame_ = 0;
   id<MTLTexture> dn_out_ = nil;
+  // Async off-frame denoiser preparation for DRS tier changes.
+  dispatch_queue_t dn_prep_queue_ = nil;
+  std::mutex dn_prep_mu_;
+  bool dn_prep_in_flight_ = false;
+  bool dn_prep_failed_ = false;
+  float dn_prep_scale_ = 0.0f;
+  int dn_prep_tier_ = -1;
+  std::unique_ptr<RtDenoiser::Prepared> dn_prep_ready_;
   // The snapshot the effects of one depth share (RtSnapshot).
   RtSnapshotMemo snap_memo_;
   const RtFrame* snap_frame_ = nullptr;
@@ -10965,7 +11326,8 @@ void main() {
   id<MTLTexture> dn_swapped_orig_ = nil;
   bool frame_gen_ = false;
   id fg_interp_ = nil;  // id<MTLFXFrameInterpolator>
-  const void* fg_coupled_scaler_ = nullptr;
+  FrameGenCacheKey fg_cache_key_;
+  FrameGenHistoryState fg_hist_;
   id<MTLTexture> fg_scene_ = nil, fg_prev_scene_ = nil, fg_out_ = nil;
   id<MTLTexture> fg_depth_ = nil, fg_motion_ = nil;
   double fg_last_t_ = 0.0, fg_pace_dt_ = 0.0;
@@ -11046,6 +11408,8 @@ void main() {
   // and the device's own quad samplers.
   std::unordered_map<ShaderId, id<MTLFunction>> enc_shaders_;
   std::unordered_map<ShaderId, uint64_t> enc_shader_hash_;  // the encoding thread's Shader::hash
+  std::unordered_set<ShaderId> enc_shader_fallback_;        // encoding thread: currently on plain RT fallback
+  uint64_t enc_frame_serial_ = 0;                           // encoding thread: originating frame serial
   // Pipelines built ahead (Recipe): the recording side's index, the
   // background compiles' results.
   std::unordered_map<uint64_t, ShaderId> sid_by_hash_;
@@ -11068,9 +11432,28 @@ void main() {
   // waiting for each; the rest under mu_.
   ShaderJobs shader_jobs_;
   Waiters<uint64_t, ShaderId> waiters_;
+  Waiters<uint64_t, ShaderId> rt_upgrade_waiters_;
+  std::vector<uint64_t> rt_upgrade_ready_;
+  struct RtFallbackSrc {
+    std::string glsl;
+    std::shared_ptr<const std::string> msl;
+    bool translated = false;
+  };
+  std::unordered_map<uint64_t, RtFallbackSrc> rt_fallback_src_;
+  struct ShaderOrderInfo {
+    uint32_t first_use = 0;
+    uint32_t cost_us = 0;
+  };
+  std::unordered_map<uint64_t, ShaderOrderInfo> shader_order_;
+  std::unordered_set<uint64_t> shader_use_seen_;
+  uint32_t shader_use_seq_ = 0;
+  std::string shader_order_path_;
+  FILE* shader_order_file_ = nullptr;
+  bool rt_shader_fallback_ = true;  // RECOMP_RT_SHADER_FALLBACK
   bool lazy_ = true;          // RECOMP_LAZY_SHADERS
   bool prefetching_ = false;  // the lanes have started (AdoptFinished)
   std::vector<dispatch_queue_t> lanes_;  // RECOMP_SHADER_LANES
+  dispatch_queue_t urgent_lane_ = nil;   // dedicated urgent/upgrade lane
   size_t next_lane_ = 0;
   std::string msl_path_;
   FILE* msl_file_ = nullptr;
@@ -11417,6 +11800,11 @@ void main() {
     }
   }
 
+  ClearOnlyCap clear_only_cap_;
+  bool cap_empty_presents_ = true;
+  bool frame_had_nonclear_ = false;
+  uint32_t frame_clear_flags_ = 0;
+  uint32_t frame_clear_argb_ = 0;
   int pace_present_mode_ = -1;  // -1 auto (on with vsync), 0 off, 1 forced on
   int in_flight_ = 2;           // RECOMP_FRAMES_IN_FLIGHT (default 2)
   bool explicit_in_flight_ = false;

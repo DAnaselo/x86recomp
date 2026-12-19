@@ -146,18 +146,31 @@ inline std::string RecipeFile(const std::string& dir) {
   return dir + "/metal-pipelines-v1-" + CacheGeneration() + ".bin";
 }
 inline std::string MslCacheFile(const std::string& dir) { return dir + "/metal-msl-v" + CacheGeneration() + ".bin"; }
+inline std::string ShaderOrderFile(const std::string& dir) {
+  return dir + "/metal-shader-order-v1-" + CacheGeneration() + ".bin";
+}
 inline std::string ArchiveFolder(const std::string& dir) { return dir + "/metal-archives-v1"; }
+
+// Persisted first-use order and compile cost for every drawn shader, so
+// subsequent launches prioritize early-needed and costly shaders first.
+struct ShaderOrderRecord {
+  uint64_t hash;
+  uint32_t first_use;  // 1-based draw sequence on first use (0 if cost-only update)
+  uint32_t cost_us;    // compile + translate wall time in microseconds (0 if unknown)
+};
+static_assert(sizeof(ShaderOrderRecord) == 16, "no padding");
 
 // Other generations' MSL caches and recipe files in `dir` (ours by their
 // names, the earlier unversioned ones too) removed once unused for 30 days.
 inline void RemoveOldGenerations(const std::string& dir) {
-  const std::string msl = MslCacheFile(dir), recipes = RecipeFile(dir);
+  const std::string msl = MslCacheFile(dir), recipes = RecipeFile(dir), order = ShaderOrderFile(dir);
   NSFileManager* fm = NSFileManager.defaultManager;
   for (NSString* ns in [fm contentsOfDirectoryAtPath:@(dir.c_str()) error:nil]) {
     const std::string name = ns.UTF8String, path = dir + "/" + name;
-    const bool ours = (name.rfind("metal-msl-v", 0) == 0 || name.rfind("metal-pipelines-v", 0) == 0) &&
+    const bool ours = (name.rfind("metal-msl-v", 0) == 0 || name.rfind("metal-pipelines-v", 0) == 0 ||
+                       name.rfind("metal-shader-order-v", 0) == 0) &&
                       name.size() > 4 && name.compare(name.size() - 4, 4, ".bin") == 0;
-    if (!ours || path == msl || path == recipes) continue;
+    if (!ours || path == msl || path == recipes || path == order) continue;
     NSDate* m = [fm attributesOfItemAtPath:@(path.c_str()) error:nil].fileModificationDate;
     if (m && -m.timeIntervalSinceNow > 30 * 86400.0 && [fm removeItemAtPath:@(path.c_str()) error:nil])
       std::fprintf(stderr, "gfx: %s removed (another shader translation, unused for 30 days)\n", name.c_str());

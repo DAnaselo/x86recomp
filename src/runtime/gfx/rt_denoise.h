@@ -134,6 +134,21 @@ class RtDenoiser {
   // Null (why said in *why) where RtDenoiseSupported is false or the
   // kernels do not compile.
   static std::unique_ptr<RtDenoiser> Make(id<MTLDevice> dev, std::string* why);
+  // Off-thread prepared scaler and textures for a target size; safe to build
+  // on a background queue while the frame thread keeps using Current(), then
+  // installed atomically at a frame boundary via Adopt().
+  struct Prepared {
+    id scaler = nil;
+    id<MTLTexture> motion = nil, depth = nil, albedo = nil, prev_albedo = nil, normal = nil, roughness = nil,
+                   specular = nil, hit = nil, reactive = nil, depth_lit = nil, prev_depth = nil;
+    Set set;
+    MTLPixelFormat color = MTLPixelFormatInvalid;
+    MTLTextureUsage color_usage = 0, output_usage = 0;
+    double create_ms = 0.0;
+  };
+  static std::unique_ptr<Prepared> Prepare(id<MTLDevice> dev, uint32_t in_w, uint32_t in_h, uint32_t out_w,
+                                           uint32_t out_h, MTLPixelFormat color, bool hit_distance);
+  bool Adopt(std::unique_ptr<Prepared> prepared, std::vector<id>* retired = nullptr);
   // The scaler and its textures for a w x h colour of format `color`, with
   // the hit distance input or not (remade, history and all, when any of
   // these changes: the objects let go added to `retired` where given).
@@ -172,10 +187,13 @@ class RtDenoiser {
   // `out` (NewOutput's), with the set's motion, depth, guides and masks.
   static void EncodeDenoise(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> color, id<MTLTexture> out,
                             const RtDenoiseFrame& f);
+  void SetTiledMask(bool on) { tiled_mask_ = on; }
+  bool TiledMask() const { return tiled_mask_; }
 
  private:
   id<MTLDevice> dev_ = nil;
-  id<MTLComputePipelineState> guide_pipe_ = nil, mask_pipe_ = nil;
+  id<MTLComputePipelineState> guide_pipe_ = nil, mask_pipe_ = nil, mask_tiled_pipe_ = nil;
+  bool tiled_mask_ = true;
   // The set's owners.
   id scaler_ = nil;
   id<MTLTexture> motion_ = nil, depth_ = nil, albedo_ = nil, prev_albedo_ = nil, normal_ = nil, roughness_ = nil,

@@ -37,6 +37,8 @@ struct DrsController {
   std::vector<float> tiers;
   int cur_tier = 0;
   uint64_t last_serial = 0;
+  uint64_t min_serial = 0;  // ignore samples from older generations/resolutions
+  int cooldown = 0;         // wait for representative samples after a transition
   double ema_ms = 0.0;
   int over = 0;
   int under = 0;
@@ -54,23 +56,40 @@ struct DrsController {
     }
     over = 0;
     under = 0;
+    cooldown = 0;
   }
 
-  void ResetSamples() {
+  void ResetSamples(uint64_t ignore_through_serial = 0, int cooldown_frames = 0) {
     ema_ms = 0.0;
     over = 0;
     under = 0;
+    if (ignore_through_serial > min_serial) min_serial = ignore_through_serial;
+    cooldown = std::max(0, cooldown_frames);
   }
 
-  // Feed one completed GPU scene sample. Returns true and writes *out_scale
-  // when the controller decides to change tiers.
-  bool Step(uint64_t sample_serial, double gpu_ms, int target_fps, float* out_scale) {
+  // Commit an asynchronously prepared tier transition at a frame boundary:
+  // updates cur_tier, discards older-generation samples through `serial`, and
+  // rate-limits further transitions until representative samples arrive.
+  void CommitTier(int tier_index, uint64_t after_serial, int cooldown_frames = 12) {
+    if (tiers.empty()) return;
+    cur_tier = std::clamp(tier_index, 0, int(tiers.size()) - 1);
+    ResetSamples(after_serial, cooldown_frames);
+  }
+
+  // Evaluate whether the next completed GPU sample calls for a tier change
+  // WITHOUT mutating cur_tier yet (for asynchronous off-frame preparation).
+  // Returns true and writes *out_tier and *out_scale when a step is suggested.
+  bool SuggestStep(uint64_t sample_serial, double gpu_ms, int target_fps, int* out_tier, float* out_scale) {
     if (tiers.size() <= 1 || target_fps <= 0) return false;
-    if (sample_serial == 0 || sample_serial <= last_serial) return false;
+    if (sample_serial == 0 || sample_serial <= last_serial || sample_serial <= min_serial) return false;
     if (!(gpu_ms > 0.1 && gpu_ms < 500.0)) return false;
 
     last_serial = sample_serial;
     ema_ms = ema_ms <= 0.0 ? gpu_ms : (ema_ms * 0.85 + gpu_ms * 0.15);
+    if (cooldown > 0) {
+      cooldown--;
+      return false;
+    }
     const double budget_ms = 0.85 * (1000.0 / double(target_fps));
     int next_tier = cur_tier;
     if (ema_ms > budget_ms * 1.08) {
@@ -86,10 +105,19 @@ struct DrsController {
       under = 0;
     }
     if (next_tier == cur_tier) return false;
+    if (out_tier) *out_tier = next_tier;
+    if (out_scale) *out_scale = tiers[next_tier];
+    return true;
+  }
+
+  // Feed one completed GPU scene sample. Returns true and writes *out_scale
+  // when the controller decides to change tiers (commits synchronously).
+  bool Step(uint64_t sample_serial, double gpu_ms, int target_fps, float* out_scale) {
+    int next_tier = cur_tier;
+    if (!SuggestStep(sample_serial, gpu_ms, target_fps, &next_tier, out_scale)) return false;
     cur_tier = next_tier;
     over = 0;
     under = 0;
-    if (out_scale) *out_scale = tiers[cur_tier];
     return true;
   }
 };

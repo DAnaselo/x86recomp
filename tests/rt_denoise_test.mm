@@ -558,6 +558,91 @@ int DenoiseChecks(const Gpu& g, RtDenoiser* dn) {
     std::printf("MetalFX frame interpolation supported: %s\n",
                 recomp::gfx::FrameGenSupported(g.dev) ? "yes" : "no");
   }
+  {
+    // Off-thread Prepare + atomic Adopt + tiled vs untiled reactive mask parity
+    // with history, reversed depth, shifted/off-screen reprojection, and odd
+    // dimensions (non-multiple of 16x8).
+    const uint32_t ow = 137, oh = 73;
+    auto prep = RtDenoiser::Prepare(g.dev, ow, oh, ow, oh, MTLPixelFormatRGBA16Float, true);
+    fails += Check(prep != nullptr, "off-thread RtDenoiser::Prepare for odd dimensions (137x73)");
+    if (prep) {
+      std::vector<id> retired;
+      const bool adopted = dn->Adopt(std::move(prep), &retired);
+      fails += Check(adopted && dn->Current().w == ow && dn->Current().h == oh,
+                     "atomic RtDenoiser::Adopt for odd dimensions");
+      if (adopted) {
+        const RtDenoiser::Set s = dn->Current();
+        // Seed prev_depth and depth_lit with non-trivial depth gradient + moving patch.
+        std::vector<float> d_prev(ow * oh), d_cur(ow * oh), d_moved(ow * oh);
+        for (uint32_t y = 0; y < oh; y++) {
+          for (uint32_t x = 0; x < ow; x++) {
+            const float base = 0.15f + 0.7f * (float(x) / float(ow)) * (float(y) / float(oh));
+            d_prev[y * ow + x] = base;
+            const bool patch = (x >= 30 && x < 55 && y >= 15 && y < 40);
+            d_cur[y * ow + x] = patch ? 0.08f : base;
+            d_moved[y * ow + x] = (x >= 120 && x < 135 && y >= 60 && y < 71) ? 0.9f : d_cur[y * ow + x];
+          }
+        }
+        id<MTLTexture> t_depth = Texture(g, MTLPixelFormatDepth32Float, ow, oh, MTLTextureUsageShaderRead);
+        id<MTLTexture> t_hit = Texture(g, MTLPixelFormatR16Float, ow, oh, MTLTextureUsageShaderRead);
+        Upload(g, t_depth, d_moved.data(), 4);
+        std::vector<float> hd(ow * oh, 3.5f);
+        const std::vector<__fp16> hh = ToHalves(hd);
+        Upload(g, t_hit, hh.data(), 2);
+
+        // Populate depth_lit and prev_depth through private staging copies.
+        id<MTLTexture> st_prev = Texture(g, MTLPixelFormatR32Float, ow, oh, MTLTextureUsageShaderRead);
+        id<MTLTexture> st_cur = Texture(g, MTLPixelFormatR32Float, ow, oh, MTLTextureUsageShaderRead);
+        Upload(g, st_prev, d_prev.data(), 4);
+        Upload(g, st_cur, d_cur.data(), 4);
+
+        const float shifted_m[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.22f, -0.15f, 0.0f, 1.0f,  // pushes right/top edges off-screen
+        };
+        const float ident_m[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        id<MTLBuffer> c0 = [g.dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> c1 = [g.dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+
+        for (int variant = 0; variant < 2; variant++) {
+          const bool reversed = variant == 1;
+          const float* mat = variant == 0 ? ident_m : shifted_m;
+          auto run_mode = [&](bool tiled, id<MTLBuffer> cb_counts, std::vector<uint8_t>* out_r,
+                              std::vector<uint8_t>* out_h) {
+            std::memset(cb_counts.contents, 0, 16);
+            dn->SetTiledMask(tiled);
+            Run(g, ^(id<MTLCommandBuffer> cb) {
+              id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+              [bl copyFromTexture:st_prev toTexture:s.prev_depth];
+              [bl copyFromTexture:st_cur toTexture:s.depth_lit];
+              [bl endEncoding];
+              dn->EncodeMasks(cb, s, t_depth, t_hit, cb_counts, 0, true, mat, reversed);
+            });
+            *out_r = Download(g, s.reactive, 1);
+            *out_h = Download(g, s.hit, 2);
+          };
+          std::vector<uint8_t> r_orig, h_orig, r_tile, h_tile;
+          run_mode(false, c0, &r_orig, &h_orig);
+          run_mode(true, c1, &r_tile, &h_tile);
+          const uint32_t cnt0 = *static_cast<const uint32_t*>(c0.contents);
+          const uint32_t cnt1 = *static_cast<const uint32_t*>(c1.contents);
+          char msg[160];
+          std::snprintf(msg, sizeof msg,
+                        "tiled mask matches untiled byte-for-byte (%s, 137x73; count %u vs %u)",
+                        reversed ? "reversed + shifted" : "standard", cnt0, cnt1);
+          fails += Check(r_orig == r_tile && h_orig == h_tile && cnt0 == cnt1 && cnt0 > 0, msg);
+        }
+        dn->SetTiledMask(true);
+      }
+    }
+  }
   return fails;
 }
 

@@ -530,7 +530,7 @@ function(recomp_add_lifted target dir)
     target_compile_options(${target} PRIVATE -fprofile-instr-generate)
   elseif(RECOMP_PGO)
     target_compile_options(${target} PRIVATE -fprofile-instr-use=${RECOMP_PGO}
-                           -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+                           -Wno-profile-instr-unprofiled)
   endif()
 endfunction()
 

@@ -5,8 +5,10 @@
 #import <MetalFX/MetalFX.h>
 #include <simd/simd.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "runtime/gfx/gpu_timer.h"
@@ -162,6 +164,79 @@ kernel void rt_denoise_masks_cs(constant RtDenoiseMaskParams& p [[buffer(0)]],
   const uint n = simd_sum(moved ? 1u : 0u);
   if (simd_is_first() && n) atomic_fetch_add_explicit(counts, n, memory_order_relaxed);
 }
+// Shared-tile variant: computes the 18x10 neighborhood of depth disocclusion
+// once per 16x8 threadgroup (180 evaluations vs up to 640 per full group),
+// preserving exact neighbor-check order and 0.99 cutoff. Must be dispatched
+// with full 16x8 threadgroups (dispatchThreadgroups).
+kernel void rt_denoise_masks_tiled_cs(constant RtDenoiseMaskParams& p [[buffer(0)]],
+                                      device atomic_uint* counts [[buffer(1)]],
+                                      depth2d<float, access::read> depth [[texture(0)]],
+                                      texture2d<float, access::read> depth_lit [[texture(1)]],
+                                      texture2d<half, access::read> hit [[texture(2)]],
+                                      texture2d<half, access::read> albedo [[texture(3)]],
+                                      texture2d<half, access::read> prev_albedo [[texture(4)]],
+                                      texture2d<half, access::read> motion [[texture(5)]],
+                                      texture2d<half, access::write> reactive [[texture(6)]],
+                                      texture2d<half, access::write> hit_out [[texture(7)]],
+                                      texture2d<float, access::read> prev_depth [[texture(8)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+  threadgroup float grid[180];
+  const uint tid = (gid.y % 8u) * 16u + (gid.x % 16u);
+  const int2 origin = int2((gid.x / 16u) * 16u, (gid.y / 8u) * 8u) - 1;
+  if ((p.flags & 4u) != 0u) {
+    for (uint h = tid; h < 180u; h += 128u) {
+      grid[h] = rt_dn_depth_disocc(depth_lit, prev_depth, p,
+                                   origin + int2(int(h % 18u), int(h / 18u)), int2(p.size));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const bool in = gid.x < p.size.x && gid.y < p.size.y;
+  bool moved = false;
+  if (in) {
+    moved = depth.read(rt_dn_at(depth, gid, p.size)) != depth_lit.read(gid).r;
+    float react = moved ? 1.0 : 0.0;
+    const int2 ig = int2(gid);
+    const int2 sz = int2(p.size);
+    if (!moved && (p.flags & 4u) != 0u) {
+      const uint n = (gid.y % 8u + 1u) * 18u + (gid.x % 16u) + 1u;
+      float dr = grid[n];
+      if (dr < 0.99) dr = max(dr, grid[n + 1u]);
+      if (dr < 0.99) dr = max(dr, grid[n - 1u]);
+      if (dr < 0.99) dr = max(dr, grid[n + 18u]);
+      if (dr < 0.99) dr = max(dr, grid[n - 18u]);
+      react = max(react, dr);
+      if (react > 0.25) moved = true;
+    }
+    if (react < 0.99 && (p.flags & 2u) != 0u) {
+      const float2 inv_sz = 1.0 / float2(p.size);
+      const float2 uv = (float2(gid) + 0.5) * inv_sz;
+      const float2 prev_uv = uv + float2(motion.read(gid).rg);
+      if (prev_uv.x >= 0.0 && prev_uv.x < 1.0 && prev_uv.y >= 0.0 && prev_uv.y < 1.0) {
+        const uint2 pxy = min(uint2(prev_uv * float2(p.size)), p.size - 1u);
+        const float3 prev_a = float3(prev_albedo.read(pxy).rgb);
+        const int2 lim = sz - 1;
+        float3 mn = float3(1e6), mx = float3(-1e6);
+        for (int dy = -1; dy <= 1; dy++) {
+          for (int dx = -1; dx <= 1; dx++) {
+            const uint2 q = uint2(clamp(ig + int2(dx, dy), int2(0), lim));
+            const float3 a = float3(albedo.read(q).rgb);
+            mn = min(mn, a);
+            mx = max(mx, a);
+          }
+        }
+        const float3 excess = max(max(mn - prev_a, prev_a - mx), float3(0.0));
+        const float diff = max(excess.r, max(excess.g, excess.b));
+        react = max(react, saturate((diff - 0.04) * 5.0) * 0.90);
+        if (react > 0.25) moved = true;
+      }
+    }
+    reactive.write(half4(half(react)), gid);
+    float d = (p.flags & 1u) != 0u ? float(hit.read(rt_dn_at(hit, gid, p.size)).r) : 0.0;
+    hit_out.write(half4(half(d > 0.0 ? d : p.sky_distance)), gid);
+  }
+  const uint n = simd_sum(moved ? 1u : 0u);
+  if (simd_is_first() && n) atomic_fetch_add_explicit(counts, n, memory_order_relaxed);
+}
 )";
 
 struct RtDenoiseMaskParams {
@@ -282,30 +357,25 @@ std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why
     if (m->guide_pipe_)
       m->mask_pipe_ = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rt_denoise_masks_cs"]
                                                          error:&err];
+    if (m->mask_pipe_)
+      m->mask_tiled_pipe_ =
+          [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rt_denoise_masks_tiled_cs"] error:&err];
   }
-  if (!m->guide_pipe_ || !m->mask_pipe_) {
+  if (!m->guide_pipe_ || !m->mask_pipe_ || !m->mask_tiled_pipe_) {
     if (why) *why = std::string("its kernels: ") + err.localizedDescription.UTF8String;
     return nullptr;
   }
+  if (const char* e = std::getenv("RECOMP_RT_DENOISE_TILED_MASK")) m->tiled_mask_ = *e != '0';
   return m;
 }
 
-bool RtDenoiser::Ensure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, MTLPixelFormat color,
-                        bool hit_distance, std::vector<id>* retired) {
-  if (scaler_ && in_w == set_.w && in_h == set_.h && out_w == set_.out_w && out_h == set_.out_h && color == color_ &&
-      hit_distance == set_.hit_on)
-    return true;
-  if (retired)
-    for (id o : {scaler_, (id)motion_, (id)depth_, (id)albedo_, (id)prev_albedo_, (id)normal_, (id)roughness_,
-                 (id)specular_, (id)hit_, (id)reactive_, (id)depth_lit_, (id)prev_depth_})
-      if (o) retired->push_back(o);
-  scaler_ = nil;
-  motion_ = depth_ = albedo_ = prev_albedo_ = normal_ = roughness_ = specular_ = hit_ = reactive_ = depth_lit_ =
-      prev_depth_ = nil;
-  set_ = Set{};
-  if (!in_w || !in_h || !out_w || !out_h) return false;
+std::unique_ptr<RtDenoiser::Prepared> RtDenoiser::Prepare(id<MTLDevice> dev, uint32_t in_w, uint32_t in_h,
+                                                          uint32_t out_w, uint32_t out_h, MTLPixelFormat color,
+                                                          bool hit_distance) {
+  if (!dev || !in_w || !in_h || !out_w || !out_h) return nullptr;
   const uint32_t w = in_w, h = in_h;
   if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
+    const auto t0 = std::chrono::steady_clock::now();
     MTLFXTemporalDenoisedScalerDescriptor* sd = [MTLFXTemporalDenoisedScalerDescriptor new];
     sd.colorTextureFormat = color;
     sd.depthTextureFormat = MTLPixelFormatDepth32Float;
@@ -327,65 +397,111 @@ bool RtDenoiser::Ensure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t o
     sd.inputHeight = in_h;
     sd.outputWidth = out_w;
     sd.outputHeight = out_h;
-    id<MTLFXTemporalDenoisedScaler> sc = [sd newTemporalDenoisedScalerWithDevice:dev_];
+    id<MTLFXTemporalDenoisedScaler> sc = [sd newTemporalDenoisedScalerWithDevice:dev];
     if (!sc) {
       std::fprintf(stderr, "gfx: MetalFX's denoiser for %ux%u -> %ux%u (pixel format %lu) could not be made\n", in_w,
                    in_h, out_w, out_h, (unsigned long)color);
-      return false;
+      return nullptr;
     }
-    // The reactive mask's usage has a new name from macOS 27 and iOS 27 on;
-    // an older SDK declares only the old one, so the new one has to be
-    // compiled out there (@available alone is a run-time check).
     MTLTextureUsage reactive_usage;
-#if defined(__MAC_27_0)  // (an SDK that has the property)
+#if defined(__MAC_27_0)
     if (@available(macOS 27.0, iOS 27.0, tvOS 27.0, *))
       reactive_usage = sc.reactiveMaskTextureUsage;
     else
 #endif
       reactive_usage = sc.reactiveTextureUsage;
     const MTLTextureUsage rw = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
-    motion_ = PrivateTexture(dev_, MTLPixelFormatRG16Float, w, h,
-                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.motionTextureUsage);
-    depth_ = PrivateTexture(dev_, MTLPixelFormatDepth32Float, w, h,
-                            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.depthTextureUsage);
-    albedo_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, rw | sc.diffuseAlbedoTextureUsage);
-    prev_albedo_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, MTLTextureUsageShaderRead);
-    normal_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, rw | sc.normalTextureUsage);
-    roughness_ = PrivateTexture(dev_, MTLPixelFormatR16Float, w, h, rw | sc.roughnessTextureUsage);
-    specular_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, rw | sc.specularAlbedoTextureUsage);
-    hit_ = PrivateTexture(dev_, MTLPixelFormatR16Float, w, h, rw | sc.specularHitDistanceTextureUsage);
-    reactive_ = PrivateTexture(dev_, MTLPixelFormatR8Unorm, w, h, rw | reactive_usage);
-    depth_lit_ = PrivateTexture(dev_, MTLPixelFormatR32Float, w, h, rw);
-    prev_depth_ = PrivateTexture(dev_, MTLPixelFormatR32Float, w, h, MTLTextureUsageShaderRead);
-    if (!motion_ || !depth_ || !albedo_ || !prev_albedo_ || !normal_ || !roughness_ || !specular_ || !hit_ ||
-        !reactive_ || !depth_lit_ || !prev_depth_)
-      return false;
-    color_usage_ = sc.colorTextureUsage;
-    output_usage_ = sc.outputTextureUsage;
-    scaler_ = sc;
-    color_ = color;
-    set_.scaler = scaler_;
-    set_.motion = motion_;
-    set_.depth = depth_;
-    set_.albedo = albedo_;
-    set_.prev_albedo = prev_albedo_;
-    set_.normal = normal_;
-    set_.roughness = roughness_;
-    set_.specular = specular_;
-    set_.hit = hit_;
-    set_.reactive = reactive_;
-    set_.depth_lit = depth_lit_;
-    set_.prev_depth = prev_depth_;
-    set_.w = w;
-    set_.h = h;
-    set_.out_w = out_w;
-    set_.out_h = out_h;
-    set_.hit_on = hit_distance;
-    std::fprintf(stderr, "gfx: MetalFX's denoiser %ux%u -> %ux%u (pixel format %lu)%s\n", in_w, in_h, out_w, out_h,
-                 (unsigned long)color, hit_distance ? ", with the reflections' hit distance" : "");
-    return true;
+    auto p = std::make_unique<Prepared>();
+    p->motion = PrivateTexture(dev, MTLPixelFormatRG16Float, w, h,
+                               MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.motionTextureUsage);
+    p->depth = PrivateTexture(dev, MTLPixelFormatDepth32Float, w, h,
+                              MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.depthTextureUsage);
+    p->albedo = PrivateTexture(dev, MTLPixelFormatRGBA16Float, w, h, rw | sc.diffuseAlbedoTextureUsage);
+    p->prev_albedo = PrivateTexture(dev, MTLPixelFormatRGBA16Float, w, h, MTLTextureUsageShaderRead);
+    p->normal = PrivateTexture(dev, MTLPixelFormatRGBA16Float, w, h, rw | sc.normalTextureUsage);
+    p->roughness = PrivateTexture(dev, MTLPixelFormatR16Float, w, h, rw | sc.roughnessTextureUsage);
+    p->specular = PrivateTexture(dev, MTLPixelFormatRGBA16Float, w, h, rw | sc.specularAlbedoTextureUsage);
+    p->hit = PrivateTexture(dev, MTLPixelFormatR16Float, w, h, rw | sc.specularHitDistanceTextureUsage);
+    p->reactive = PrivateTexture(dev, MTLPixelFormatR8Unorm, w, h, rw | reactive_usage);
+    p->depth_lit = PrivateTexture(dev, MTLPixelFormatR32Float, w, h, rw);
+    p->prev_depth = PrivateTexture(dev, MTLPixelFormatR32Float, w, h, MTLTextureUsageShaderRead);
+    if (!p->motion || !p->depth || !p->albedo || !p->prev_albedo || !p->normal || !p->roughness || !p->specular ||
+        !p->hit || !p->reactive || !p->depth_lit || !p->prev_depth)
+      return nullptr;
+    p->color_usage = sc.colorTextureUsage;
+    p->output_usage = sc.outputTextureUsage;
+    p->scaler = sc;
+    p->color = color;
+    p->set.scaler = p->scaler;
+    p->set.motion = p->motion;
+    p->set.depth = p->depth;
+    p->set.albedo = p->albedo;
+    p->set.prev_albedo = p->prev_albedo;
+    p->set.normal = p->normal;
+    p->set.roughness = p->roughness;
+    p->set.specular = p->specular;
+    p->set.hit = p->hit;
+    p->set.reactive = p->reactive;
+    p->set.depth_lit = p->depth_lit;
+    p->set.prev_depth = p->prev_depth;
+    p->set.w = w;
+    p->set.h = h;
+    p->set.out_w = out_w;
+    p->set.out_h = out_h;
+    p->set.hit_on = hit_distance;
+    p->create_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return p;
   }
-  return false;
+  return nullptr;
+}
+
+bool RtDenoiser::Adopt(std::unique_ptr<Prepared> p, std::vector<id>* retired) {
+  if (!p || !p->scaler) return false;
+  if (retired)
+    for (id o : {scaler_, (id)motion_, (id)depth_, (id)albedo_, (id)prev_albedo_, (id)normal_, (id)roughness_,
+                 (id)specular_, (id)hit_, (id)reactive_, (id)depth_lit_, (id)prev_depth_})
+      if (o) retired->push_back(o);
+  scaler_ = p->scaler;
+  motion_ = p->motion;
+  depth_ = p->depth;
+  albedo_ = p->albedo;
+  prev_albedo_ = p->prev_albedo;
+  normal_ = p->normal;
+  roughness_ = p->roughness;
+  specular_ = p->specular;
+  hit_ = p->hit;
+  reactive_ = p->reactive;
+  depth_lit_ = p->depth_lit;
+  prev_depth_ = p->prev_depth;
+  set_ = p->set;
+  color_ = p->color;
+  color_usage_ = p->color_usage;
+  output_usage_ = p->output_usage;
+  std::fprintf(stderr, "gfx: MetalFX's denoiser %ux%u -> %ux%u (pixel format %lu, %.1f ms)%s\n", set_.w, set_.h,
+               set_.out_w, set_.out_h, (unsigned long)color_, p->create_ms,
+               set_.hit_on ? ", with the reflections' hit distance" : "");
+  return true;
+}
+
+bool RtDenoiser::Ensure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, MTLPixelFormat color,
+                        bool hit_distance, std::vector<id>* retired) {
+  if (scaler_ && in_w == set_.w && in_h == set_.h && out_w == set_.out_w && out_h == set_.out_h && color == color_ &&
+      hit_distance == set_.hit_on)
+    return true;
+  auto prepared = Prepare(dev_, in_w, in_h, out_w, out_h, color, hit_distance);
+  if (!prepared) {
+    if (retired)
+      for (id o : {scaler_, (id)motion_, (id)depth_, (id)albedo_, (id)prev_albedo_, (id)normal_, (id)roughness_,
+                   (id)specular_, (id)hit_, (id)reactive_, (id)depth_lit_, (id)prev_depth_})
+        if (o) retired->push_back(o);
+    scaler_ = nil;
+    motion_ = depth_ = albedo_ = prev_albedo_ = normal_ = roughness_ = specular_ = hit_ = reactive_ = depth_lit_ =
+        prev_depth_ = nil;
+    set_ = Set{};
+    return false;
+  }
+  return Adopt(std::move(prepared), retired);
 }
 
 id<MTLTexture> RtDenoiser::NewOutput(MTLTextureUsage extra) const {
@@ -430,7 +546,8 @@ void RtDenoiser::EncodeMasks(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTextu
   q.sky_distance = kRtReflectionSkyDistance;
   q.flags = hit_flag | prev_flag | depth_flag | rev_flag;
   id<MTLComputeCommandEncoder> e = TimedCompute(cmd, "denoise mask");
-  [e setComputePipelineState:mask_pipe_];
+  const bool use_tiled = tiled_mask_ && mask_tiled_pipe_ != nil;
+  [e setComputePipelineState:use_tiled ? mask_tiled_pipe_ : mask_pipe_];
   [e setBytes:&q length:sizeof q atIndex:0];
   [e setBuffer:counts offset:offset atIndex:1];
   [e setTexture:depth atIndex:0];
@@ -442,10 +559,15 @@ void RtDenoiser::EncodeMasks(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTextu
   [e setTexture:t.reactive atIndex:6];
   [e setTexture:t.hit atIndex:7];
   [e setTexture:t.prev_depth ? t.prev_depth : t.depth_lit atIndex:8];
-  [e dispatchThreads:MTLSizeMake(t.w, t.h, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+  if (use_tiled) {
+    [e dispatchThreadgroups:MTLSizeMake((t.w + 15) / 16, (t.h + 7) / 8, 1)
+      threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+  } else {
+    [e dispatchThreads:MTLSizeMake(t.w, t.h, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+  }
   [e endEncoding];
   if ((t.albedo && t.prev_albedo) || (t.depth_lit && t.prev_depth)) {
-    id<MTLBlitCommandEncoder> bl = [cmd blitCommandEncoder];
+    id<MTLBlitCommandEncoder> bl = TimedBlit(cmd, "denoise history copy");
     if (t.albedo && t.prev_albedo) [bl copyFromTexture:t.albedo toTexture:t.prev_albedo];
     if (t.depth_lit && t.prev_depth) [bl copyFromTexture:t.depth_lit toTexture:t.prev_depth];
     [bl endEncoding];

@@ -104,6 +104,16 @@ class OnceJobs {
     return std::shared_ptr<Value>(s, &*s->value);  // (keeps the slot)
   }
 
+  // Non-blocking check: returns the value immediately if the job is already
+  // Done, otherwise nullptr without starting or waiting on the job.
+  std::shared_ptr<Value> TryGetReady(const Key& key) {
+    std::lock_guard<std::mutex> l(mu_);
+    auto it = slots_.find(key);
+    if (it == slots_.end() || it->second->state != State::Done) return nullptr;
+    std::shared_ptr<Slot> s = it->second;
+    return std::shared_ptr<Value>(s, &*s->value);
+  }
+
   // Key's job queued on `lane`, unless it has been started or queued
   // already, or the key has none. Not after Close.
   void Prefetch(const Key& key, const Lane& lane) {
