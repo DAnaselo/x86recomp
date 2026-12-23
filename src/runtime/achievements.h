@@ -51,6 +51,8 @@ struct PresentOverlayBitmap {
 };
 
 // False when there is nothing to draw. `rgba` stays valid until the next call.
+// So one thread calls it, the one that uploads the pixels (the graphics
+// backend's encoding thread), and no other.
 // `scene` is true once the renderer has presented a first scene.
 // `scale` is drawable pixels per window point.
 using PresentOverlayFn = bool (*)(int view_px_w, int view_px_h, float scale, bool scene,

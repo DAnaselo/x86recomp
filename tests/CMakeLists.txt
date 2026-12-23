@@ -682,6 +682,16 @@ if(APPLE AND NOT RECOMP_IOS)
   add_test(NAME metal_depth_proxy COMMAND metal_depth_proxy_test)
   set_tests_properties(metal_depth_proxy PROPERTIES SKIP_RETURN_CODE 77
     ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_depth_proxy_home")
+
+  # The port's overlay is asked by the encoding thread only, also while
+  # empty frames are presented.
+  add_executable(metal_overlay_thread_test metal_overlay_thread_test.cpp)
+  target_compile_features(metal_overlay_thread_test PRIVATE cxx_std_20)
+  target_include_directories(metal_overlay_thread_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(metal_overlay_thread_test PRIVATE recomp_gfx SDL3::SDL3)
+  add_test(NAME metal_overlay_thread COMMAND metal_overlay_thread_test)
+  set_tests_properties(metal_overlay_thread PROPERTIES SKIP_RETURN_CODE 77
+    ENVIRONMENT "CFFIXED_USER_HOME=${CMAKE_CURRENT_BINARY_DIR}/metal_overlay_thread_home")
 endif()
 
 # metal_prewarm_test: PrewarmCaches (gfx/prewarm.h) on a cache folder of

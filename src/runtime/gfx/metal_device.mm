@@ -1918,31 +1918,14 @@ class MetalDevice final : public Device {
     uint64_t submitted_serial = 0;
     bool pace_after = false;
     bool vsync_now = false;
-    bool skip_present = false;
-    uint64_t skip_sleep_ns = 0;
+    uint64_t cap_sleep_ns = 0;
     {
       std::lock_guard<std::recursive_mutex> l(mu_);
-      bool overlay_active = false;
-      if (const PresentOverlayFn fn = ::recomp::PresentOverlay()) {
-        PresentOverlayBitmap bm{};
-        if (fn(bb_w_, bb_h_, 1.0f, first_scene_, &bm) && bm.rgba && bm.width > 0 && bm.height > 0)
-          overlay_active = true;
-      }
-      const bool is_clear_only = !frame_open_ && !frame_had_nonclear_ && !overlay_active && !recorder_;
+      const bool is_clear_only = !frame_open_ && !frame_had_nonclear_ && !recorder_;
       const ClearOnlyCap::Signature cap_sig{bb_w_, bb_h_, frame_clear_flags_, frame_clear_argb_};
       frame_had_nonclear_ = false;
       frame_clear_flags_ = 0;
-      const ClearOnlyCap::Decision cap_dec =
-          clear_only_cap_.Evaluate(cap_empty_presents_, is_clear_only, cap_sig, NowNs());
-      if (cap_dec.skip_gpu) {
-        FirstScene();
-        EndBoostLate();
-        AdoptFinished();
-        clear_flags_ = 0;
-        skip_present = true;
-        skip_sleep_ns = cap_dec.sleep_ns;
-      }
-      if (!skip_present) {
+      cap_sleep_ns = clear_only_cap_.Evaluate(cap_empty_presents_, is_clear_only, cap_sig, NowNs());
       FirstScene();
       EndBoostLate();
       // The flight recorder (flight_recorder.h): the frame as shown and the
@@ -2001,13 +1984,9 @@ class MetalDevice final : public Device {
       EndFrame();
       if (drs_target_fps_ > 0) UpdateDynamicResolution();
       pace_after = low_latency_ && !sync_;
-      }
-    }
-    if (skip_present) {
-      if (skip_sleep_ns > 0) SDL_DelayPrecise(skip_sleep_ns);
-      return;
     }
     if (pace_after) PaceAfterPresent(submitted_serial, vsync_now);
+    if (cap_sleep_ns > 0) SDL_DelayPrecise(cap_sleep_ns);
   }
 
   // The frame log's lines of a presented frame (frame_log.h), at Present on

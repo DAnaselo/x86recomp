@@ -1,11 +1,11 @@
 #pragma once
-// Caps redundant consecutive unchanged clear-only Present submissions (zero
-// draws, zero uploads, unchanged backbuffer dimensions & clear color, no
-// active overlay). Tight loading/transition loops can otherwise submit tens
-// of thousands of identical empty frames per second; letting the first two
-// frames render populates both swapchain buffers, and subsequent unchanged
-// clear-only frames skip redundant GPU submission and pace to ~60 Hz while
-// immediately resuming on any draw, clear-color fade, resize, or overlay.
+// Paces redundant consecutive unchanged clear-only Present submissions (zero
+// draws, zero uploads, unchanged backbuffer dimensions & clear color) to
+// ~60 Hz: tight loading/transition loops can otherwise submit tens of
+// thousands of identical empty frames per second. Every frame is still
+// submitted and shown, so what else is on the screen (an overlay, a window
+// just uncovered or resized, the gamma ramp) does not wait for the loop to
+// end. A draw, a clear-color fade or a resize is not held up.
 
 #include <cstdint>
 
@@ -13,7 +13,7 @@ namespace recomp::gfx {
 
 struct ClearOnlyCap {
   static constexpr uint64_t kIntervalNs = 16'666'667ull;  // ~60 Hz cadence
-  static constexpr uint32_t kWarmupFrames = 2;            // populate front & back buffers
+  static constexpr uint32_t kWarmupFrames = 2;            // identical frames not paced yet
 
   struct Signature {
     int w = 0;
@@ -25,11 +25,6 @@ struct ClearOnlyCap {
     }
   };
 
-  struct Decision {
-    bool skip_gpu = false;
-    uint64_t sleep_ns = 0;
-  };
-
   Signature last_{};
   uint32_t streak_ = 0;
   uint64_t last_step_ns_ = 0;
@@ -39,10 +34,11 @@ struct ClearOnlyCap {
     last_step_ns_ = 0;
   }
 
-  Decision Evaluate(bool enabled, bool is_clear_only, const Signature& sig, uint64_t now_ns) {
+  // How long to sleep after this frame, in ns (0: not at all).
+  uint64_t Evaluate(bool enabled, bool is_clear_only, const Signature& sig, uint64_t now_ns) {
     if (!enabled || !is_clear_only || sig.w <= 0 || sig.h <= 0) {
       Reset();
-      return {};
+      return 0;
     }
     if (streak_ > 0 && sig == last_) {
       streak_++;
@@ -50,22 +46,19 @@ struct ClearOnlyCap {
       last_ = sig;
       streak_ = 1;
       last_step_ns_ = now_ns;
-      return {};
+      return 0;
     }
     if (streak_ <= kWarmupFrames) {
       last_step_ns_ = now_ns;
-      return {};
+      return 0;
     }
-    Decision d;
-    d.skip_gpu = true;
     const uint64_t elapsed = now_ns >= last_step_ns_ ? (now_ns - last_step_ns_) : 0;
     if (elapsed < kIntervalNs) {
-      d.sleep_ns = kIntervalNs - elapsed;
       last_step_ns_ += kIntervalNs;
-    } else {
-      last_step_ns_ = now_ns;
+      return kIntervalNs - elapsed;
     }
-    return d;
+    last_step_ns_ = now_ns;
+    return 0;
   }
 };
 

@@ -114,22 +114,25 @@ void TestClearOnlyCap() {
   const recomp::gfx::ClearOnlyCap::Signature fade{1920, 1080, 1, 0xFF101010u};
   uint64_t t = 1'000'000'000ull;
 
-  // First 2 identical clear-only frames must render to populate front & back buffers.
-  auto d1 = cap.Evaluate(true, true, black, t);
-  auto d2 = cap.Evaluate(true, true, black, t + 100'000ull);
-  CHECK(!d1.skip_gpu && !d2.skip_gpu, "First two identical clear-only frames must render");
+  // The first 2 identical clear-only frames are not held up.
+  CHECK(cap.Evaluate(true, true, black, t) == 0, "First clear-only frame is not paced");
+  CHECK(cap.Evaluate(true, true, black, t + 100'000ull) == 0, "Nor is the second");
 
-  // 3rd identical frame right after skips redundant GPU submission and paces to ~60 Hz.
-  auto d3 = cap.Evaluate(true, true, black, t + 500'000ull);
-  CHECK(d3.skip_gpu && d3.sleep_ns > 15'000'000ull, "3rd identical clear-only frame skips GPU and paces");
+  // From the 3rd on they pace to ~60 Hz, the time between them counted.
+  CHECK(cap.Evaluate(true, true, black, t + 500'000ull) > 15'000'000ull, "3rd identical clear-only frame paces");
+  uint64_t now = t + 500'000ull + 16'266'667ull;  // (as if it had slept)
+  for (int i = 0; i < 60; i++) now += cap.Evaluate(true, true, black, now) + 1'000'000ull;
+  CHECK(now - t > 990'000'000ull && now - t < 1'050'000'000ull, "60 of them take a second, also with work between them");
+  CHECK(cap.Evaluate(true, true, black, now + 20'000'000ull) == 0, "One already late is not held up");
 
-  // Clear-color change (fade) immediately resumes GPU submission with zero delay.
-  auto d4 = cap.Evaluate(true, true, fade, t + 1'000'000ull);
-  CHECK(!d4.skip_gpu && d4.sleep_ns == 0, "Clear-color fade must immediately resume GPU submission");
+  // Clear-color change (fade) is not held up.
+  CHECK(cap.Evaluate(true, true, fade, now + 21'000'000ull) == 0, "Clear-color fade must not wait");
 
   // Drawing a frame resets streak.
-  auto d5 = cap.Evaluate(true, false, black, t + 2'000'000ull);
-  CHECK(!d5.skip_gpu && cap.streak_ == 0, "Non-clear frame resets clear-only streak");
+  CHECK(cap.Evaluate(true, false, black, now + 22'000'000ull) == 0 && cap.streak_ == 0,
+        "Non-clear frame resets clear-only streak");
+  for (int i = 0; i < 4; i++)
+    CHECK(cap.Evaluate(false, true, black, now + 23'000'000ull) == 0, "Off, nothing is held up");
 }
 
 void TestFrameGenHistoryAndCacheKey() {
