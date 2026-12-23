@@ -7020,8 +7020,10 @@ void main() {
             "recomp.gfx.dn_prep",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
       }
+      uint32_t gen;
       {
         std::lock_guard<std::mutex> l(dn_prep_mu_);
+        gen = dn_prep_gen_;
         dn_prep_in_flight_ = true;
         dn_prep_failed_ = false;
         dn_prep_ready_.reset();
@@ -7035,6 +7037,7 @@ void main() {
         if (!closing->load()) p = RtDenoiser::Prepare(dev, in_w, in_h, out_w, out_h, fmt, hit);
         std::lock_guard<std::mutex> l(dn_prep_mu_);
         dn_prep_in_flight_ = false;
+        if (gen != dn_prep_gen_) return;
         if (p && !closing->load())
           dn_prep_ready_ = std::move(p);
         else
@@ -7187,6 +7190,7 @@ void main() {
     dn_why_ = why;
     {
       std::lock_guard<std::mutex> l(dn_prep_mu_);
+      dn_prep_gen_++;  // (one being made: dropped when done)
       dn_prep_ready_.reset();
       dn_prep_failed_ = false;
     }
@@ -11220,6 +11224,7 @@ void main() {
   id<MTLTexture> dn_out_ = nil;
   // Async off-frame denoiser preparation for DRS tier changes.
   dispatch_queue_t dn_prep_queue_ = nil;
+  uint32_t dn_prep_gen_ = 0;  // under dn_prep_mu_
   std::mutex dn_prep_mu_;
   bool dn_prep_in_flight_ = false;
   bool dn_prep_failed_ = false;
