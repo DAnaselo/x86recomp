@@ -3375,8 +3375,8 @@ class MetalDevice final : public Device {
     // the variant drawn (whose compile settles whether it has the ray
     // queries).
     const Shader& drawn_ps = ps_id == d.ps ? ps : *FindShader(ps_id);
-    if (vs.hash) RecordShaderUse(vs.hash);
-    if (drawn_ps.hash) RecordShaderUse(drawn_ps.hash);
+    if (!vs.use_noted) RecordShaderUse(d.vs);
+    if (!drawn_ps.use_noted) RecordShaderUse(ps_id);
     if (!vs.fn) EnsureShader(d.vs);
     if (!drawn_ps.fn) EnsureShader(ps_id);
     // One tracing its reflections itself (the shader drawn has the ray
@@ -7471,6 +7471,7 @@ void main() {
     std::bitset<256> float_reads;
     int rel_const_base = -1;  // hlsl::Program's
     uint64_t hash = 0;  // of its translation: the same from run to run (0: the device's own)
+    bool use_noted = false;  // drawn in this run (RecordShaderUse)
     uint32_t varyings = 0;  // locations written (vertex) or read (pixel): hlsl::VaryingMask
     // Pixel shaders: the translation, and its variants for vertex shaders
     // that leave some of its inputs unwritten, by the inputs they do write
@@ -9464,11 +9465,18 @@ void main() {
     utimes(shader_order_path_.c_str(), nullptr);
   }
 
-  void RecordShaderUse(uint64_t hash) {
-    if (!shader_use_seen_.insert(hash).second) return;
+  // The first draw of a shader (use_noted: asked for every draw).
+  void RecordShaderUse(ShaderId sid) {
+    Shader& sh = shaders_.at(sid);
+    sh.use_noted = true;
+    const uint64_t hash = sh.hash;
+    if (!hash || !shader_use_seen_.insert(hash).second) return;
     const uint32_t seq = ++shader_use_seq_;
     auto& e = shader_order_[hash];
-    if (e.first_use == 0 || seq < e.first_use) e.first_use = seq;
+    // (Written only where it tells a later run something new: the file is
+    // read whole at every start and never shortened.)
+    if (e.first_use != 0 && seq >= e.first_use) return;
+    e.first_use = seq;
     if (!shader_order_file_) return;
     const ShaderOrderRecord r{hash, seq, e.cost_us};
     std::fwrite(&r, sizeof r, 1, shader_order_file_);
