@@ -10499,6 +10499,7 @@ void main() {
       {
         std::lock_guard<std::mutex> l(pace->mu);
         if (enc_serial > pace->disp_done) pace->disp_done = enc_serial;
+        pace->disp_silent = false;
         if (t > 0) {
           if (pace->last_present_t > 0) {
             const double dt = t - pace->last_present_t;
@@ -11677,6 +11678,7 @@ void main() {
     std::condition_variable cv;
     uint64_t gpu_done = 0;
     uint64_t disp_done = 0;
+    bool disp_silent = false;  // a wait for the display ran out: none until a presented handler runs again
     double last_present_t = 0.0;
     double refresh_s = 0.0;
     double work_ring[16] = {};
@@ -11741,11 +11743,13 @@ void main() {
       if (pace_->PeakWork() > period * 0.80) pace_->heavy_cooldown = std::max(pace_->heavy_cooldown, 30);
       const int disp_depth = (pace_->heavy_cooldown > 0 && in_flight_ < 3 && !explicit_in_flight_) ? 3 : in_flight_;
       const uint64_t need_disp = next_serial > uint64_t(disp_depth) ? next_serial - uint64_t(disp_depth) : 0;
-      if (need_disp > 0 && pace_->disp_done < need_disp) {
+      if (need_disp > 0 && pace_->disp_done < need_disp && !pace_->disp_silent) {
         // Bounded wait on display presentation so minimizing/occluding the
-        // window mid-frame can never deadlock the render thread.
-        pace_->cv.wait_for(l, std::chrono::milliseconds(100),
-                           [&] { return pace_->closed || pace_->disp_done >= need_disp; });
+        // window mid-frame can never deadlock the render thread; once, and
+        // not in every frame, while the display says nothing.
+        pace_->disp_silent = !pace_->cv.wait_for(l, std::chrono::milliseconds(100), [&] {
+          return pace_->closed || pace_->disp_done >= need_disp;
+        });
       }
     }
   }
