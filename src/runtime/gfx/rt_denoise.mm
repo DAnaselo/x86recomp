@@ -80,7 +80,11 @@ static float rt_dn_depth_disocc(texture2d<float, access::read> depth_lit,
   const uint2 upx = uint2(clamp(px, int2(0), sz - 1));
   const float d = depth_lit.read(upx).r;
   const float2 uv = (float2(upx) + 0.5) / float2(p.size);
-  const float4 prev_h = p.m * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+  // (p.m * float4(x, y, d, 1), its sums in one fixed order: the two mask
+  // kernels are compiled apart, and fast math took the library's product in
+  // another order in each. A last bit here decides which 3x3 is read below.)
+  const float4 prev_h = fma(p.m[0], float4(uv.x * 2.0 - 1.0),
+                            fma(p.m[1], float4(1.0 - uv.y * 2.0), fma(p.m[2], float4(d), p.m[3])));
   if (prev_h.w <= 1e-6) return 1.0;
   const float2 pr = prev_h.xy / prev_h.w;
   const float2 prev_uv = float2(pr.x * 0.5 + 0.5, 0.5 - pr.y * 0.5);

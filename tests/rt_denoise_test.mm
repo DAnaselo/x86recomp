@@ -9,7 +9,8 @@
 // (its scales logged); the guides' kernel (albedo, decoded normal,
 // roughness, specular albedo with the Fresnel of the pixel's view
 // direction) and the masks' (reactive where the depth changed, counted; the
-// hit distance, the sky's where none) against CPU references; a static
+// hit distance, the sky's where none) against CPU references; the masks'
+// two kernels, a pixel and a tile at a time, bit for bit alike; a static
 // scene with noise denoised over frames (its mean kept, its variance down);
 // a pattern panning by a known motion followed without a ghost; a reset
 // dropping the history.
@@ -646,6 +647,162 @@ int DenoiseChecks(const Gpu& g, RtDenoiser* dn) {
   return fails;
 }
 
+// The mask's two kernels, a pixel at a time and a tile of 16 x 8 at a time
+// with its depth comparisons shared, have to give the same mask, bit for
+// bit: the tiled one is only a faster way to it. A frame of what they read,
+// at w x h:
+// - the ground and a far wall, each pixel's depth off by up to a little more
+//   than the mask's range every other frame, so that much of it is neither
+//   nothing nor everything (where the neighbours' order and the stop at 0.99
+//   show);
+// - `camera`: seen by one that walks and turns; else moved by half pixels, to
+//   where the last bit of a pixel's place in the last frame decides which
+//   texels are read;
+// - an albedo that changed here and there, hit distances from a smaller
+//   picture, a square drawn since the lighting.
+struct MaskFrame {
+  std::vector<float> depth, lit;
+  std::vector<__fp16> albedo, motion, hit;
+  uint32_t hw, hh;
+  float m[16];
+};
+MaskFrame MakeMaskFrame(uint32_t w, uint32_t h, int k, bool camera, bool reversed) {
+  constexpr double n = 0.25, f = 3000;
+  MaskFrame o;
+  o.hw = (w + 1) / 2, o.hh = (h + 2) / 3;
+  double view[16], proj[16], vp[2][16], inv[16], m[16];
+  for (int j = 0; j < 2; j++) {  // (this frame's camera and the last one's)
+    const double t = k - j;
+    Camera({0.3 * t, 0.2 * t, 1.7}, {0.3 * t + std::sin(0.02 * t), 0.2 * t + std::cos(0.02 * t), 1.6}, 0.9, double(w) / h, n, f,
+           0, 0, view, proj);
+    Mul4(view, proj, vp[j]);
+  }
+  Invert4(vp[0], inv);
+  Mul4(inv, vp[1], m);
+  for (int i = 0; i < 16; i++) o.m[i] = camera ? float(m[i]) : i % 5 == 0 ? 1.0f : 0.0f;
+  if (!camera) o.m[12] = float(2 * k - 3) / float(w), o.m[13] = float(3 - k) / float(h);
+  if (reversed)  // (the depth as stored, 1 - d: the row for it, then the one for 1)
+    for (int c = 0; c < 4; c++) o.m[12 + c] += o.m[8 + c], o.m[8 + c] = -o.m[8 + c];
+  const size_t px = size_t(w) * h;
+  o.lit.resize(px), o.albedo.resize(px * 4), o.motion.resize(px * 2), o.hit.resize(size_t(o.hw) * o.hh);
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++) {
+      const uint32_t i = y * w + x, seed = uint32_t(k) * 8;
+      // One over the view depth: the ground 1.7 below, the wall 60 away.
+      const double up = (1.0 - 2.0 * (y + 0.5) / h) * std::tan(0.45) - 0.1;
+      const double z = std::max(1.0 / 60, -up / 1.7) * (1.0 + (k & 1 ? 0.15 * Noise(i, seed) : 0.0));
+      const double d = f / (f - n) * (1.0 - n * z);
+      o.lit[i] = float(reversed ? 1.0 - d : d);
+      float at[4];
+      for (int c = 0; c < 4; c++)
+        at[c] = (2 * (float(x) + 0.5f) / float(w) - 1) * o.m[c] + (1 - 2 * (float(y) + 0.5f) / float(h)) * o.m[4 + c] +
+                o.lit[i] * o.m[8 + c] + o.m[12 + c];
+      o.motion[i * 2] = __fp16(at[0] / at[3] * 0.5f + 0.5f - (float(x) + 0.5f) / float(w));
+      o.motion[i * 2 + 1] = __fp16(0.5f - at[1] / at[3] * 0.5f - (float(y) + 0.5f) / float(h));
+      for (int c = 0; c < 4; c++)
+        o.albedo[i * 4 + size_t(c)] = __fp16(0.5f + 0.02f * Noise(i, seed + 1) + (Noise(i, seed + 2) > 0.8f ? 0.3f * Noise(i, seed + 3) : 0.0f));
+    }
+  o.depth = o.lit;
+  for (uint32_t y = h / 4; y < h / 2; y++)
+    for (uint32_t x = w / 3; x < w / 2; x++) o.depth[y * w + x] = 0.9f;
+  for (size_t i = 0; i < o.hit.size(); i++) o.hit[i] = __fp16(std::max(0.0f, 40.0f * Noise(uint32_t(i), uint32_t(k) * 8 + 4)));
+  return o;
+}
+
+struct MaskTally {
+  size_t pixels = 0, wrong = 0, hit_wrong = 0, counts_wrong = 0, partial = 0;
+  float worst = 0;
+  std::string first;
+};
+// `frames` in a row, each kernel with a history of its own, which is what
+// EncodeMasks copied after the frame before; none after a cut (the fourth).
+void MaskFrames(const Gpu& g, RtDenoiser* dn, uint32_t w, uint32_t h, bool camera, bool reversed, int frames,
+                MaskTally* t) {
+  const MTLTextureUsage r = MTLTextureUsageShaderRead, rw = r | MTLTextureUsageShaderWrite;
+  id<MTLTexture> lit = Texture(g, MTLPixelFormatR32Float, w, h, rw), albedo = Texture(g, MTLPixelFormatRGBA16Float, w, h, rw),
+                 motion = Texture(g, MTLPixelFormatRG16Float, w, h, r), depth = Texture(g, MTLPixelFormatDepth32Float, w, h, r);
+  id<MTLTexture> hit = nil;
+  std::vector<id<MTLTexture>> own[2];
+  RtDenoiser::Set s[2];
+  for (int k = 0; k < 2; k++) {
+    // (The mask in the 16 bits the kernels write: finer than the denoiser's 8.)
+    own[k] = {Texture(g, MTLPixelFormatRGBA16Float, w, h, r), Texture(g, MTLPixelFormatR32Float, w, h, r),
+              Texture(g, MTLPixelFormatR16Float, w, h, rw), Texture(g, MTLPixelFormatR16Float, w, h, rw)};
+    s[k] = dn->Current();
+    s[k].w = w, s[k].h = h, s[k].hit_on = true;
+    s[k].depth_lit = lit, s[k].albedo = albedo, s[k].motion = motion;
+    s[k].prev_albedo = own[k][0], s[k].prev_depth = own[k][1], s[k].reactive = own[k][2], s[k].hit = own[k][3];
+  }
+  id<MTLBuffer> counts = [g.dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+  for (int k = 0; k < frames; k++) {
+    const MaskFrame f = MakeMaskFrame(w, h, k, camera, reversed);
+    if (!hit) hit = Texture(g, MTLPixelFormatR16Float, f.hw, f.hh, r);
+    Upload(g, lit, f.lit.data(), 4);
+    Upload(g, depth, f.depth.data(), 4);
+    Upload(g, albedo, f.albedo.data(), 8);
+    Upload(g, motion, f.motion.data(), 4);
+    Upload(g, hit, f.hit.data(), 2);
+    std::memset(counts.contents, 0, 32);
+    id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+    for (int tiled = 0; tiled < 2; tiled++) {
+      dn->SetTiledMask(tiled == 1);
+      dn->EncodeMasks(cb, s[tiled], depth, hit, counts, size_t(tiled) * 16, k != 0 && k != 3, f.m, reversed);
+    }
+    [cb commit];
+    [cb waitUntilCompleted];
+    const std::vector<uint8_t> a = Download(g, s[0].reactive, 2), b = Download(g, s[1].reactive, 2),
+                               ha = Download(g, s[0].hit, 2), hb = Download(g, s[1].hit, 2);
+    const std::vector<float> va = Halves(a), vb = Halves(b);
+    for (size_t i = 0; i < va.size(); i++) {
+      t->partial += va[i] > 0 && va[i] < 1;
+      t->hit_wrong += std::memcmp(&ha[i * 2], &hb[i * 2], 2) != 0;
+      if (!std::memcmp(&a[i * 2], &b[i * 2], 2)) continue;
+      if (!t->wrong++) {
+        char at[128];
+        std::snprintf(at, sizeof at, "; the first at (%zu, %zu) of %ux%u, frame %d: %.4f and %.4f", i % w, i / w, w, h, k, va[i],
+                      vb[i]);
+        t->first = at;
+      }
+      t->worst = std::max(t->worst, std::fabs(va[i] - vb[i]));
+    }
+    t->pixels += va.size();
+    const uint32_t* c = static_cast<const uint32_t*>(counts.contents);
+    t->counts_wrong += c[0] != c[4];
+  }
+  dn->SetTiledMask(true);
+}
+
+int MaskParityChecks(const Gpu& g, RtDenoiser* dn) {
+  int fails = 0;
+  auto check = [&](const char* sizes, const MaskTally& t, bool camera, bool reversed) {
+    char what[400];
+    std::snprintf(what, sizeof what,
+                  "the mask a tile at a time and a pixel at a time, %s, %s%s: %zu of %zu pixels differ (by %.4f at most), %zu "
+                  "hit distances, %zu counts; %zu pixels between 0 and 1%s",
+                  sizes, camera ? "a camera walking and turning" : "moved by half pixels", reversed ? ", reversed depth" : "",
+                  t.wrong, t.pixels, t.worst, t.hit_wrong, t.counts_wrong, t.partial, t.first.c_str());
+    return Check(!t.wrong && !t.hit_wrong && !t.counts_wrong && t.partial > t.pixels / 50, what);
+  };
+  for (int kind = 0; kind < 4; kind++) {
+    const bool camera = kind & 1, reversed = kind & 2;
+    // Every remainder of a tile, alone and after a whole one.
+    MaskTally small, frames;
+    for (uint32_t h : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17})
+      for (uint32_t w : {1, 2, 3, 5, 8, 11, 14, 15, 16, 17, 18, 24, 31, 32, 33})
+        @autoreleasepool {
+          MaskFrames(g, dn, w, h, camera, reversed, 2, &small);
+        }
+    fails += check("1x1 to 33x17", small, camera, reversed);
+    // An internal resolution's sizes, five frames in a row.
+    const uint32_t sizes[2][2] = {{1114, 626}, {806, 454}};
+    for (const auto& z : sizes) @autoreleasepool {
+        MaskFrames(g, dn, z[0], z[1], camera, reversed, 5, &frames);
+      }
+    fails += check("1114x626 and 806x454, frames in a row", frames, camera, reversed);
+  }
+  return fails;
+}
+
 }  // namespace
 
 int main() {
@@ -676,6 +833,7 @@ int main() {
     if (!made) return 1;
     fails += GuideChecks(g, dn.get());
     fails += DenoiseChecks(g, dn.get());
+    fails += MaskParityChecks(g, dn.get());
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
   }
