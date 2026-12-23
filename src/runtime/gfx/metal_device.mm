@@ -3191,10 +3191,11 @@ class MetalDevice final : public Device {
   }
 
   // Dedicated urgent lane for ray-query fallback upgrades and unexpected draws
-  // so they are never starved behind bulk creation-order prefetch backlogs.
+  // so they are never starved behind bulk creation-order prefetch backlogs
+  // (which they are in themselves from the first Present on: queued again).
   void PrefetchUrgent(uint64_t hash) {
     dispatch_queue_t q = urgent_lane_ ? urgent_lane_ : lanes_[next_lane_++ % lanes_.size()];
-    shader_jobs_.Prefetch(hash, [q](std::function<void()> task) { dispatch_async(q, ^{ task(); }); });
+    shader_jobs_.Prefetch(hash, [q](std::function<void()> task) { dispatch_async(q, ^{ task(); }); }, true);
   }
 
   // RECOMP_LAZY_SHADERS=0: every shader compiled in CreateShader, as

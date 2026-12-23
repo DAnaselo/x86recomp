@@ -165,6 +165,33 @@ void AskedBeforeTheLane() {
   Check(jobs.TakeFinished().empty(), "nor reports it finished");
 }
 
+// Queued on a lane with work before it, then again on one that is free: run
+// there, once.
+void QueuedAgain() {
+  Jobs jobs;
+  ManualLane busy, free;
+  int runs = 0;
+  jobs.Add(2, [&](bool) {
+    runs++;
+    return std::string("b");
+  });
+  jobs.Prefetch(2, free.Get(), true);
+  Check(free.tasks.size() == 1, "one not queued yet is queued as by Prefetch");
+  free.tasks.clear();
+  jobs.Prefetch(2, busy.Get());
+  Check(busy.tasks.empty(), "a queued job stays where it is");
+  jobs.Prefetch(2, busy.Get(), true);
+  jobs.Prefetch(2, free.Get(), true);
+  Check(busy.tasks.size() == 1 && free.tasks.size() == 1, "asked for again: queued on that lane as well");
+  free.RunAll();
+  Check(runs == 1 && jobs.TryGetReady(2) != nullptr, "the lane that comes first runs it");
+  busy.RunAll();
+  Check(runs == 1, "the other finds it done");
+  Check(jobs.TakeFinished().size() == 1, "and it is reported finished once");
+  jobs.Prefetch(2, free.Get(), true);
+  Check(free.tasks.empty(), "nothing to queue once it ran");
+}
+
 // Run on a lane while another thread asks: that one waits for it.
 void JoinedOnALane() {
   Jobs jobs;
@@ -334,6 +361,7 @@ int main() {
   SameKeyAtOnce();
   AfterDone();
   AskedBeforeTheLane();
+  QueuedAgain();
   JoinedOnALane();
   RemovedWhileRunning();
   RemovedWhileWaited();

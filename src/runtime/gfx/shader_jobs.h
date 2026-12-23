@@ -115,15 +115,18 @@ class OnceJobs {
   }
 
   // Key's job queued on `lane`, unless it has been started or queued
-  // already, or the key has none. Not after Close.
-  void Prefetch(const Key& key, const Lane& lane) {
+  // already, or the key has none. Not after Close. `again`: one queued
+  // already as well (on a lane with much before it, say): run by the lane
+  // that comes to it first.
+  void Prefetch(const Key& key, const Lane& lane, bool again = false) {
     std::shared_ptr<Slot> s;
     {
       std::lock_guard<std::mutex> l(mu_);
       if (closing_) return;
       auto it = slots_.find(key);
-      if (it == slots_.end() || it->second->state != State::Idle) return;
+      if (it == slots_.end()) return;
       s = it->second;
+      if (s->state != State::Idle && !(again && s->state == State::Queued)) return;
       s->state = State::Queued;
     }
     lane([this, s, key] {
