@@ -3087,6 +3087,10 @@ class MetalDevice final : public Device {
         Compiled plain_c = CompileShader(dev_, fit->second.glsl, false, false, false, fit->second.msl,
                                          fit->second.translated, false);
         if (plain_c.error.empty() && plain_c.fn) {
+          // (No lean variant of it: lean_ keeps one function a translation,
+          // and the plain one would stay there in place of the full
+          // shader's, whose pipelines would then trace nothing.)
+          plain_c.has_lean = false;
           TakeOver(hash, plain_c, true);
           for (ShaderId wid : waiters_.Take(hash)) {
             GiveFallback(wid, plain_c.fn, plain_c.has_lean);
