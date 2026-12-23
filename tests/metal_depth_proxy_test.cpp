@@ -1,7 +1,11 @@
-// Regression test for stale DepthProxy when a scaled depth buffer is written
-// after an earlier proxy pass (e.g., start-of-frame Clear on full-res
-// backbuffer + scaled depth, followed by internal-res G-buffer writes, then a
-// full-res pass testing depth against the scaled depth buffer).
+// The full-size copy of the scene's depth buffer (DepthProxy in
+// gfx/metal_device.mm) through the Metal device itself, with a hidden
+// window: the scene at an internal resolution below the back buffer's,
+// then draws to the back buffer that are tested against the scene's depth.
+// The copy has to hold what the scene drew, also where the frame started
+// with a clear of the back buffer with the scene's depth buffer bound,
+// which wants the copy before there is a scene; and what was drawn into
+// the copy has to stay there while nothing writes the scene's depth.
 //
 //   metal_depth_proxy_test   (skipped, exit 77, without a Metal device
 //                             or a window)
@@ -24,38 +28,63 @@ using namespace recomp::gfx;
 namespace hlsl = recomp::hlsl;
 
 constexpr int kW = 192, kH = 108;
-constexpr uint32_t kD3DPT_TRIANGLELIST = 4;
-constexpr uint32_t kD3DDECLTYPE_FLOAT3 = 2;
-constexpr uint32_t kD3DDECLTYPE_FLOAT4 = 3;
+int g_failed = 0;
 
 struct Vert {
   float x, y, z;
   float r, g, b, a;
 };
 
-void DrawQuad(Device& d, ShaderId vs, ShaderId ps, float x0, float y0, float x1, float y1, float z, float r, float g,
-              float b) {
-  const Vert verts[6] = {
-      {x0, y1, z, r, g, b, 1.0f}, {x1, y1, z, r, g, b, 1.0f}, {x1, y0, z, r, g, b, 1.0f},
-      {x0, y1, z, r, g, b, 1.0f}, {x1, y0, z, r, g, b, 1.0f}, {x0, y0, z, r, g, b, 1.0f},
+struct Quad {
+  float x0, y0, x1, y1, z;  // in clip space
+  float r, g, b;
+};
+
+void Draw(Device& d, ShaderId vs, ShaderId ps, const Quad& q, bool test, bool write) {
+  const Vert v[6] = {
+      {q.x0, q.y1, q.z, q.r, q.g, q.b, 1}, {q.x1, q.y1, q.z, q.r, q.g, q.b, 1}, {q.x1, q.y0, q.z, q.r, q.g, q.b, 1},
+      {q.x0, q.y1, q.z, q.r, q.g, q.b, 1}, {q.x1, q.y0, q.z, q.r, q.g, q.b, 1}, {q.x0, q.y0, q.z, q.r, q.g, q.b, 1},
   };
-  const VertexInput inputs[2] = {
-      {0, 0, kD3DDECLTYPE_FLOAT3},
-      {0, 12, kD3DDECLTYPE_FLOAT4},
-  };
+  const VertexInput inputs[2] = {{0, 0, 2 /* FLOAT3 */}, {0, 12, 3 /* FLOAT4 */}};
+  d.SetRenderState(7, test);    // ZENABLE
+  d.SetRenderState(14, write);  // ZWRITEENABLE
+  d.SetRenderState(23, 4);      // ZFUNC: LESSEQUAL
+  d.SetRenderState(22, 1);      // CULLMODE: NONE
   ShaderDraw sd{};
   sd.vs = vs;
   sd.ps = ps;
-  sd.prim = kD3DPT_TRIANGLELIST;
+  sd.prim = 4;  // TRIANGLELIST
   sd.primitives = 2;
   sd.vertex_count = 6;
-  sd.streams[0].data = reinterpret_cast<const uint8_t*>(verts);
-  sd.streams[0].size = sizeof verts;
+  sd.streams[0].data = reinterpret_cast<const uint8_t*>(v);
+  sd.streams[0].size = sizeof v;
   sd.streams[0].stride = sizeof(Vert);
   sd.inputs = inputs;
   sd.input_count = 2;
   d.DrawShader(sd);
 }
+
+void Bind(Device& d, TextureId color, DepthId depth) {
+  d.SetRenderTarget(color, depth);
+  d.SetViewport({0, 0, uint32_t(kW), uint32_t(kH), 0.0f, 1.0f});
+}
+
+void Expect(const char* what, const std::vector<uint32_t>& px, int x, int y, uint32_t rgb) {
+  const uint32_t got = px[size_t(y) * kW + size_t(x)] & 0xFFFFFF;
+  std::printf("%s %s: %06X, %06X expected\n", got == rgb ? "ok  " : "FAIL", what, unsigned(got), unsigned(rgb));
+  g_failed += got != rgb;
+}
+
+constexpr const char* kVs = R"(
+struct V { float4 pos : POSITION0; float4 col : COLOR0; };
+V main(float3 pos : POSITION0, float4 col : COLOR0) {
+  V o;
+  o.pos = float4(pos, 1.0);
+  o.col = col;
+  return o;
+}
+)";
+constexpr const char* kPs = "float4 main(float4 col : COLOR0) : COLOR0 { return col; }";
 
 }  // namespace
 
@@ -67,114 +96,66 @@ int main() {
     std::printf("no video: skipped (%s)\n", SDL_GetError());
     return 77;
   }
-  SDL_Window* win =
-      SDL_CreateWindow("metal_depth_proxy_test", kW, kH, SDL_WINDOW_HIDDEN | SDL_WINDOW_METAL);
+  SDL_Window* win = SDL_CreateWindow("metal_depth_proxy_test", kW, kH, SDL_WINDOW_HIDDEN | SDL_WINDOW_METAL);
   if (!win) {
     std::printf("no window: skipped (%s)\n", SDL_GetError());
     return 77;
   }
-  int failed = 0;
   {
-    std::unique_ptr<Device> d = CreateMetalDevice(win);
-    if (!d) {
+    std::unique_ptr<Device> dev = CreateMetalDevice(win);
+    if (!dev) {
       std::printf("no Metal device: skipped\n");
       return 77;
     }
-    d->ResetSwapChain(kW, kH, false);
-
-    const char* kVsSrc = R"(
-struct VSIn {
-  float3 pos : POSITION0;
-  float4 col : COLOR0;
-};
-struct VSOut {
-  float4 pos : POSITION0;
-  float4 col : COLOR0;
-};
-VSOut main(VSIn v) {
-  VSOut o;
-  o.pos = float4(v.pos, 1.0);
-  o.col = v.col;
-  return o;
-}
-)";
-    const char* kPsSrc = R"(
-struct PSIn {
-  float4 col : COLOR0;
-};
-float4 main(PSIn p) : COLOR0 {
-  return p.col;
-}
-)";
-    hlsl::Program vs_prog, ps_prog;
+    Device& d = *dev;
+    d.ResetSwapChain(kW, kH, false);
+    hlsl::Program vp, pp;
     std::string err;
-    if (!hlsl::Compile(kVsSrc, {}, "main", "vs_3_0", 0, &vs_prog, &err) ||
-        !hlsl::Compile(kPsSrc, {}, "main", "ps_3_0", 0, &ps_prog, &err)) {
+    if (!hlsl::Compile(kVs, {}, "main", "vs_3_0", 0, &vp, &err) ||
+        !hlsl::Compile(kPs, {}, "main", "ps_3_0", 0, &pp, &err)) {
       std::printf("FAIL compile: %s\n", err.c_str());
       return 1;
     }
-    const ShaderId vs = d->CreateShader(vs_prog);
-    const ShaderId ps = d->CreateShader(ps_prog);
+    const ShaderId vs = d.CreateShader(vp), ps = d.CreateShader(pp);
+    const TextureId scene = d.CreateTexture(kW, kH, 1, Format::A8R8G8B8, true);
+    const DepthId depth = d.CreateDepth(kW, kH, Format::D24S8);
 
-    const TextureId scene_rt = d->CreateTexture(kW, kH, 1, Format::A8R8G8B8, true);
-    const DepthId scene_depth = d->CreateDepth(kW, kH, Format::D24S8);
+    // The frame starts with a clear of the back buffer, the scene's depth
+    // buffer bound.
+    Bind(d, 0, depth);
+    d.Clear(0, nullptr, 7, 0xFF0000FF, 1.0f, 0);
+    // The scene: a near wall in its middle.
+    Bind(d, scene, depth);
+    d.Clear(0, nullptr, 7, 0xFF000000, 1.0f, 0);
+    Draw(d, vs, ps, {-0.5f, -0.5f, 0.5f, 0.5f, 0.25f, 0, 1, 0}, true, true);
+    // The composite (here just blue), then something behind the wall.
+    Bind(d, 0, depth);
+    Draw(d, vs, ps, {-1, -1, 1, 1, 0.9f, 0, 0, 1}, false, false);
+    Draw(d, vs, ps, {-1, -1, 1, 1, 0.75f, 1, 0, 0}, true, false);
+    // Something near in the top left corner, its depth written; a pass with
+    // the scene's depth buffer bound and not written; and something behind
+    // that corner, along the top.
+    Draw(d, vs, ps, {-1, 0.6f, -0.6f, 1, 0.1f, 1, 1, 0}, true, true);
+    Bind(d, scene, depth);
+    Draw(d, vs, ps, {-1, -1, 1, 1, 0.5f, 1, 1, 1}, false, false);
+    Bind(d, 0, depth);
+    Draw(d, vs, ps, {-1, 0.6f, 1, 1, 0.5f, 1, 0, 1}, true, false);
 
-    // 1. Start-of-frame Clear on full-res backbuffer (0) + scaled depth:
-    //    triggers DepthProxy BEFORE the G-buffer writes scene_depth.
-    d->SetRenderTarget(0, scene_depth);
-    d->SetViewport({0, 0, uint32_t(kW), uint32_t(kH), 0.0f, 1.0f});
-    d->Clear(0, nullptr, 7, 0xFF0000FF, 1.0f, 0);
+    std::vector<uint32_t> px(size_t(kW) * kH);
+    d.ReadBack({0, 0, kW, kH}, px.data(), uint32_t(kW) * 4, Format::A8R8G8B8);
+    Expect("behind the scene's wall", px, kW / 2, kH / 2, 0x0000FF);
+    Expect("beside it", px, kW - 8, kH - 8, 0xFF0000);
+    Expect("behind what was drawn to the back buffer", px, 8, 8, 0xFFFF00);
+    Expect("beside that", px, kW - 8, 8, 0xFF00FF);
 
-    // 2. Scene pass on scaled scene_rt + scaled scene_depth:
-    //    draws a solid near green wall at z = 0.25 in the center [-0.5, 0.5].
-    d->SetRenderTarget(scene_rt, scene_depth);
-    d->SetViewport({0, 0, uint32_t(kW), uint32_t(kH), 0.0f, 1.0f});
-    d->Clear(0, nullptr, 7, 0xFF000000, 1.0f, 0);
-    d->SetRenderState(7, 1);   // D3DRS_ZENABLE = TRUE
-    d->SetRenderState(14, 1);  // D3DRS_ZWRITEENABLE = TRUE
-    d->SetRenderState(23, 4);  // D3DRS_ZFUNC = D3DCMP_LESSEQUAL
-    d->SetRenderState(22, 1);  // D3DRS_CULLMODE = NONE
-    DrawQuad(*d, vs, ps, -0.5f, -0.5f, 0.5f, 0.5f, 0.25f, 0.0f, 1.0f, 0.0f);
-
-    // 3. Full-viewport composite draw to backbuffer (sets composited_ = true),
-    //    painting background blue without touching depth.
-    d->SetRenderTarget(0, scene_depth);
-    d->SetViewport({0, 0, uint32_t(kW), uint32_t(kH), 0.0f, 1.0f});
-    d->SetRenderState(7, 0);   // D3DRS_ZENABLE = FALSE
-    d->SetRenderState(14, 0);  // D3DRS_ZWRITEENABLE = FALSE
-    DrawQuad(*d, vs, ps, -1.0f, -1.0f, 1.0f, 1.0f, 0.9f, 0.0f, 0.0f, 1.0f);
-
-    // 4. Post-composite full-res 3D draw on backbuffer + scaled scene_depth:
-    //    draws a far red quad at z = 0.75 across the whole screen with depth test.
-    //    DepthProxy MUST refresh from Step 2's scene_depth so the center is occluded!
-    d->SetRenderState(7, 1);   // D3DRS_ZENABLE = TRUE
-    d->SetRenderState(14, 0);  // D3DRS_ZWRITEENABLE = FALSE
-    d->SetRenderState(23, 4);  // D3DRS_ZFUNC = D3DCMP_LESSEQUAL
-    DrawQuad(*d, vs, ps, -1.0f, -1.0f, 1.0f, 1.0f, 0.75f, 1.0f, 0.0f, 0.0f);
-
-    std::vector<uint32_t> px(size_t(kW) * kH, 0);
-    d->ReadBack({0, 0, kW, kH}, px.data(), uint32_t(kW) * 4, Format::A8R8G8B8);
-
-    const uint32_t center = px[size_t(kH / 2) * kW + size_t(kW / 2)] & 0xFFFFFFu;
-    const uint32_t corner = px[size_t(8) * kW + size_t(8)] & 0xFFFFFFu;
-    std::printf("center=%06X (want blue 0000FF, occluded), corner=%06X (want red FF0000, visible)\n", center, corner);
-    if (center != 0x0000FFu) {
-      std::printf("FAIL: far red quad bled through near wall in DepthProxy (stale depth proxy!)\n");
-      failed++;
-    }
-    if (corner != 0xFF0000u) {
-      std::printf("FAIL: far red quad was unexpectedly occluded outside near wall\n");
-      failed++;
-    }
-
-    d->DestroyDepth(scene_depth);
-    d->DestroyTexture(scene_rt);
-    d->DestroyShader(ps);
-    d->DestroyShader(vs);
+    d.DestroyDepth(depth);
+    d.DestroyTexture(scene);
+    d.DestroyShader(ps);
+    d.DestroyShader(vs);
   }
   SDL_DestroyWindow(win);
   SDL_Quit();
-  if (failed) return 1;
+  if (g_failed) return 1;
   std::printf("ok\n");
   return 0;
 }

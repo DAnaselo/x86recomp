@@ -1881,6 +1881,7 @@ class MetalDevice final : public Device {
       dk.read = dk.wmask = 0xFF;
     }
     BindDepth(dk);
+    if (dk.write) pass_depth_written_ = true;
     Raster(MTLCullModeNone, MTLTriangleFillModeFill, 0, 0);
     ViewportOf({0, 0, double(pass_.w), double(pass_.h), 0, 1});
     StencilRef(uint8_t(stencil));
@@ -3494,6 +3495,7 @@ class MetalDevice final : public Device {
     }
     depth_used_ = dk.test || dk.write;
     BindDepth(dk);
+    if (dk.write) pass_depth_written_ = true;
     if (dk.write && tri && pass_.w == bb_w_ && pass_.h == bb_h_) frame_depth_draws_++;
 
     // Rasterizer: D3D culls by screen winding, CW (2) or CCW (3); front
@@ -6031,7 +6033,11 @@ class MetalDevice final : public Device {
       sd.autoExposureEnabled = YES;
       sd.requiresSynchronousInitialization = YES;
       bool reactive_on = false;
-      if (@available(macOS 14.4, iOS 17.4, *)) {
+      // The reactive mask, off by default: it breaks up thin things that
+      // stand still (their flicker was 19 times as strong with it).
+      const char* mask = std::getenv("RECOMP_METALFX_REACTIVE");
+      if (!(mask && *mask == '1')) {
+      } else if (@available(macOS 14.4, iOS 17.4, *)) {
         sd.reactiveMaskTextureEnabled = YES;
         sd.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
         reactive_on = true;
@@ -7422,7 +7428,7 @@ void main() {
     bool scene = false;
     WDepth wd;            // the projection draws from w use (reversed_z.h)
     uint64_t rt_epoch = 0, rt_camera = 0;  // as Tex's (RtNoteWrites)
-    uint64_t version = 1;  // bumped on non-proxy writes so DepthProxy refreshes
+    uint64_t version = 1;  // the passes that wrote it, not its full-size copy: DepthProxy refreshes
   };
   // A texture by id (null if none): through tex_at_, not the map.
   Tex* FindTex(TextureId tid) const { return tid < tex_at_.size() ? tex_at_[tid] : nullptr; }
@@ -8907,6 +8913,10 @@ void main() {
       else if (seen < kBareAfter) seen++;  // (kPassNeedsDepth stays)
     }
     if (perf_ && pass_has_depth_ && !pass_bare_ && !pass_depth_used_) pc_.idle_passes++;
+    // (Only a pass that wrote it: what was drawn into the full-size copy
+    // stays while the scene's depth does.)
+    if (pass_depth_written_ && !pass_.proxy)
+      if (auto it = depths_.find(pass_.depth_id); it != depths_.end()) it->second.version++;
     pass_bare_ = false;
     pass_sig_ = 0;
   }
@@ -9013,6 +9023,7 @@ void main() {
     pass_has_depth_ = pass_.depth != nil;
     pass_sig_ = open_ps_ && bare_targets ? PassSig(open_ps_) : 0;
     pass_depth_used_ = pass_.proxy || (clear_flags_ & 6) || ml_into;
+    pass_depth_written_ = (clear_flags_ & 2) != 0;
     if (perf_ && pass_.depth) {
       pc_.depth_passes++;
       if (bare) pc_.bare_passes++;
@@ -9061,8 +9072,6 @@ void main() {
         clear_flags_ |= 4;
         clear_stencil_ = 0;
       }
-    } else if (!bare && pd.depth && pass_.depth_id) {
-      if (auto dit = depths_.find(pass_.depth_id); dit != depths_.end()) dit->second.version++;
     }
     if (bare) pd.depth = nil;
     pd.why = why;
@@ -11390,7 +11399,7 @@ void main() {
   bool pass_bare_ = false, bare_next_ = false;
   ShaderId open_ps_ = 0;
   uint64_t pass_sig_ = 0;
-  bool pass_has_depth_ = false, pass_depth_used_ = false;
+  bool pass_has_depth_ = false, pass_depth_used_ = false, pass_depth_written_ = false;
   std::unordered_map<uint64_t, uint8_t> pass_idle_;
   // The pass report's PassWhy, recording side: a caller's reason for the
   // EndEncoders it is about to call, why the last render pass ended, that
